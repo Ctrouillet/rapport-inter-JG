@@ -9,8 +9,96 @@ from pathlib import Path
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Modèle Groq qui a fonctionné en dernier (évite de réessayer des modèles morts)
+_GROQ_STATE = {"model": None}
+
 app = Flask(__name__)
 CORS(app)
+# Signatures envoyées en base64 dans des champs texte : relever les limites (défaut 500 Ko)
+app.config["MAX_FORM_MEMORY_SIZE"] = 25 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 60 * 1024 * 1024
+
+# ── Installation emoji + configuration fontconfig pour LibreOffice ────────────
+def _ensure_emoji_font():
+    """Installe Noto Color Emoji et configure fontconfig comme fallback universel."""
+    import subprocess, os
+    noto_path = '/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf'
+    installed = os.path.exists(noto_path)
+    if not installed:
+        try:
+            subprocess.run(['apt-get', 'install', '-y', '--no-install-recommends',
+                            'fonts-noto-color-emoji'],
+                           capture_output=True, timeout=120)
+            installed = os.path.exists(noto_path)
+            logger.info("Noto Color Emoji install: %s", "OK" if installed else "ECHEC")
+        except Exception as e:
+            logger.warning("Emoji font install error: %s", e)
+    # Créer règle fontconfig : Noto Color Emoji = fallback pour tout caractère manquant
+    fc_dir  = '/etc/fonts/conf.d'
+    fc_file = os.path.join(fc_dir, '99-emoji-fallback.conf')
+    if installed and not os.path.exists(fc_file):
+        fc_conf = """<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <!-- Noto Color Emoji comme fallback universel pour les emoji SMP -->
+  <alias>
+    <family>Arial</family>
+    <prefer>
+      <family>Arial</family>
+      <family>Noto Color Emoji</family>
+    </prefer>
+  </alias>
+  <alias>
+    <family>sans-serif</family>
+    <prefer>
+      <family>DejaVu Sans</family>
+      <family>Noto Color Emoji</family>
+    </prefer>
+  </alias>
+</fontconfig>"""
+        try:
+            os.makedirs(fc_dir, exist_ok=True)
+            with open(fc_file, 'w') as f:
+                f.write(fc_conf)
+            subprocess.run(['fc-cache', '-f'], capture_output=True, timeout=30)
+            logger.info("fontconfig emoji fallback configuré")
+        except Exception as e:
+            logger.warning("fontconfig config error: %s", e)
+
+_ensure_emoji_font()
+
+
+def _ensure_weasyprint():
+    """Installe WeasyPrint + dépendances système si nécessaire."""
+    try:
+        import weasyprint  # noqa
+        return True
+    except ImportError:
+        pass
+    import subprocess, sys
+    try:
+        subprocess.run(
+            ['apt-get', 'install', '-y', '--no-install-recommends',
+             'libpangocairo-1.0-0', 'libpango-1.0-0', 'libcairo2',
+             'libgdk-pixbuf2.0-0', 'shared-mime-info'],
+            capture_output=True, timeout=120
+        )
+    except Exception as e:
+        logger.warning("apt-get WeasyPrint deps: %s", e)
+    try:
+        subprocess.run(
+            [sys.executable, '-m', 'pip', 'install', '--quiet',
+             '--break-system-packages', 'weasyprint'],
+            capture_output=True, timeout=180
+        )
+        import weasyprint  # noqa
+        logger.info("WeasyPrint installé avec succès")
+        return True
+    except Exception as e:
+        logger.error("Échec installation WeasyPrint: %s", e)
+        return False
+
+_weasyprint_ok = _ensure_weasyprint()
 
 TEMP_DIR = Path(tempfile.gettempdir()) / "rapports_jg"
 TEMP_DIR.mkdir(exist_ok=True)
@@ -147,6 +235,21 @@ def esc(text):
     return s
 
 
+import re as _re_emoji
+_SMP_RE     = _re_emoji.compile(r'[\U00010000-\U0010FFFF]+', _re_emoji.UNICODE)
+_SMP_SPLIT  = _re_emoji.compile(r'([\U00010000-\U0010FFFF]+)', _re_emoji.UNICODE)
+
+def _strip_emoji(text):
+    """Supprime les emoji SMP (U+10000+) du texte — LibreOffice ne peut pas les rendre."""
+    return _SMP_RE.sub('', str(text or '')).strip()
+
+def _runs_emoji_split(text, rpr_normal, rpr_emoji):
+    """Utilise uniquement rpr_normal (emoji déjà supprimés en amont via _strip_emoji)."""
+    if not text:
+        return ''
+    return '<w:r>' + rpr_normal + '<w:t xml:space="preserve">' + esc(str(text)) + '</w:t></w:r>'
+
+
 def slugify(s, max_len=20):
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", str(s)).strip("-")
     return slug[:max_len].strip("-")
@@ -195,6 +298,650 @@ def convertir_en_pdf(docx_path):
         return None
     except Exception as e:
         logger.error("Erreur LibreOffice: " + str(e))
+        return None
+
+
+def _mc_html_events(evenements_brut, parse_fn, prof_fn, batch_fn=None, resume=None, photos_fn=None):
+    """Génère le HTML des blocs événements (avec vrais emoji).
+    Tous les textes sont réécrits en 1 seul appel API via batch_fn.
+    Si `resume` est une liste, y ajoute (heure, type, description) pour le récapitulatif."""
+    import re as _re, html as _hl
+    h = lambda t: _hl.escape(str(t or ''))
+    brut = str(evenements_brut or '').strip()
+    if brut in ("RAS", "Non renseigné.", "", "-", "None"):
+        return '<p class="ras">Aucun événement notable à signaler au cours de cette vacation.</p>'
+    items = [e.strip() for e in _re.split(r'=>+|\n(?=\s*\[\d{1,2}\s*[h:]\s*\d{2}\])', brut) if e.strip()]
+    if not items:
+        return '<p class="ras">Aucun événement notable à signaler au cours de cette vacation.</p>'
+    # 1) Découper chaque événement
+    decoupes = []
+    for item in items:
+        pa = _re.split(r'→|->', item, maxsplit=1)
+        main_p = pa[0].strip()
+        pd = _re.split(r' — | - ', main_p, maxsplit=1)
+        decoupes.append((pd[0].strip(),
+                         pd[1].strip() if len(pd) > 1 else "",
+                         pa[1].strip() if len(pa) > 1 else ""))
+    # 2) Réécrire toutes les descriptions + actions en 1 seul appel
+    a_reecrire = []
+    for _, d, a in decoupes:
+        a_reecrire += [d, a]
+    if batch_fn:
+        reecrits = batch_fn(a_reecrire)
+    else:
+        reecrits = [prof_fn(t) if t else t for t in a_reecrire]
+    parts_out = []
+    for k, (entete, _, _) in enumerate(decoupes):
+        desc = reecrits[2 * k] or "—"
+        action = reecrits[2 * k + 1] or "—"
+        m = _re.match(r'^\[?\s*(\d{1,2}\s*[h:]\s*\d{2})\s*\]?\s*:?\s*(.*)', entete)
+        heure = m.group(1).replace(' ', '') if m else "—"
+        type_txt = parse_fn(m.group(2).strip() if m else entete)
+        if resume is not None:
+            resume.append((heure, type_txt, desc))
+        parts_out.append(
+            f'<div class="evt-block"><div class="evt-hdr">'
+            f'<span class="evt-time">{h(heure)}</span>'
+            f'<span class="evt-type">{h(type_txt)}</span></div>'
+            f'<div class="evt-body">'
+            f'<div class="evt-row"><span class="evt-lbl">Description :</span><span class="evt-val">{h(desc)}</span></div>'
+            f'<div class="evt-row"><span class="evt-lbl action-lbl">Action :</span><span class="evt-val">{h(action)}</span></div>'
+            f'</div>'
+            + (photos_fn(k + 1, heure) if photos_fn else '')
+            + f'</div>'
+        )
+    return '\n'.join(parts_out)
+
+
+# ═══ Helpers rondes + photos ═══════════════════════════════════════════════
+_RONDE_ENTREE = re.compile(r'^(\d{1,2}\s*[h:]\s*\d{2})\s*:\s*(.*)$', re.DOTALL)
+
+def _decouper_rondes(texte):
+    """'=> 19h55 : RAS => 20h40 : Porte ouverte' → [('19h55','RAS'), ('20h40','Porte ouverte')].
+    Une entrée qui ne suit pas le format reste telle quelle : (None, texte)."""
+    parts = []
+    for e in re.split(r'=>+|\n', str(texte or '')):
+        e = e.strip()
+        if not e:
+            continue
+        m = _RONDE_ENTREE.match(e)
+        parts.append((m.group(1).replace(' ', ''), m.group(2).strip()) if m else (None, e))
+    return parts
+
+def _est_ras(commentaire):
+    c = re.sub(r'[\s.!,;:-]+', ' ', str(commentaire or '')).strip().lower()
+    return c in ('', 'ras', 'r a s', 'rien a signaler', 'rien à signaler', 'néant', 'neant')
+
+def _recomposer_rondes(parts, original):
+    if not parts:
+        return original
+    return "\n".join(f"=> {h} : {c}" if h else f"=> {c}" for h, c in parts)
+
+_PHOTO_REF = re.compile(r'^(R|E)(\d+)(?:-(\d{1,2}h\d{2}))?__')
+
+def _ref_photo(nom):
+    """Nom de fichier -> (kind, num, heure) ; kind 'R' (ronde), 'E' (événement) ou ''."""
+    from urllib.parse import unquote
+    base = unquote(str(nom or '')).split('?')[0].rstrip('/').split('/')[-1]
+    m = _PHOTO_REF.match(base)
+    if not m:
+        return ('', 0, '')
+    hh = ''
+    if m.group(3):
+        a_, b_ = m.group(3).split('h')
+        hh = f"{int(a_)}h{b_}"
+    return (m.group(1), int(m.group(2)), hh)
+
+
+def _telecharger_photos(raw, max_photos=12, timeout=10, noms=None, with_meta=False):
+    """URLs (séparées par espace / virgule / retour ligne) → liste de data URI image.
+    Les fichiers non-image (PDF, Word…) et les URL en échec sont ignorés."""
+    import urllib.request as _ur
+    from concurrent.futures import ThreadPoolExecutor
+    if isinstance(raw, (list, tuple)):
+        raw = " ".join(str(x) for x in raw)
+    urls = []
+    for p in re.split(r'(?=https?://)', str(raw or '')):
+        u = p.strip().strip('\\').strip('"').strip(',').strip(';').strip()
+        if u.startswith('http') and u not in urls:
+            urls.append(u)
+    urls = urls[:max_photos]
+    if not urls:
+        return []
+    _noms = [n.strip() for n in re.split(r'\|\|', str(noms or '')) if n.strip()] if noms else []
+
+    def _one(u):
+        try:
+            req = _ur.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+            with _ur.urlopen(req, timeout=timeout) as r:
+                data = r.read()
+            head = data[:12]
+            if not (head[:3] == b'\xff\xd8\xff' or head[:8] == b'\x89PNG\r\n\x1a\n'
+                    or head[:4] == b'GIF8' or (head[:4] == b'RIFF' and data[8:12] == b'WEBP')):
+                logger.warning("Photo ignorée (format non image ou HEIC) : %s", u[:80])
+                return None
+            mime = "image/jpeg"
+            try:  # réduit le poids + corrige l'orientation des photos de téléphone
+                from PIL import Image, ImageOps
+                im = Image.open(io.BytesIO(data))
+                im = ImageOps.exif_transpose(im)
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                im.thumbnail((1600, 1600))
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=82, optimize=True)
+                data = buf.getvalue()
+            except Exception as e:
+                logger.warning("Photo non redimensionnée (%s) : on garde l'original", e)
+                mime = "image/png" if head[:4] == b'\x89PNG' else "image/jpeg"
+            return "data:%s;base64,%s" % (mime, base64.b64encode(data).decode())
+        except Exception as e:
+            logger.warning("Photo URL ignorée (%s) : %s", e, u[:80])
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        res = list(ex.map(_one, urls))
+    ok = [r for r in res if r]
+    logger.info("Photos : %d/%d intégrables", len(ok), len(urls))
+    if with_meta:
+        metas = []
+        for i, (u, r) in enumerate(zip(urls, res)):
+            if not r:
+                continue
+            nom = _noms[i] if i < len(_noms) and _ref_photo(_noms[i])[0] else u
+            k, n, hh = _ref_photo(nom)
+            metas.append({'uri': r, 'kind': k, 'num': n, 'heure': hh})
+        return metas
+    return ok
+
+
+def _photos_inline_html(uris, legende=""):
+    """Petite grille de photos (3 par ligne) à placer sous une ronde / un événement."""
+    if not uris:
+        return ""
+    pad = (-len(uris)) % 3
+    tds = [f'<td class="iph-cell"><img class="iph-img" src="{u}"></td>' for u in uris]
+    tds += ['<td class="iph-cell-vide"></td>'] * pad
+    rows = "".join('<tr>' + ''.join(tds[i:i+3]) + '</tr>' for i in range(0, len(tds), 3))
+    cap = f'<div class="iph-cap">{legende}</div>' if legende else ''
+    return f'<div class="iph-wrap">{cap}<table class="iph-tbl">{rows}</table></div>'
+
+
+def generer_pdf_html_mc(ctx):
+    """Génère le PDF Main Courante via WeasyPrint — design fidèle Jet Guards Rapport d'Intervention."""
+    import html as _hl, os as _os, re as _re2
+    h = lambda t: _hl.escape(str(t or ''))
+
+    # ── Format date JJ-MM-AA ─────────────────────────────────────────────────
+    def _fmt_date(s):
+        try:
+            return datetime.strptime(str(s)[:10], "%Y-%m-%d").strftime("%d-%m-%Y")
+        except Exception:
+            return str(s or '')
+    _dv = _fmt_date(ctx.get('date_vacation', ''))
+
+    def _sig_html(uri):
+        """Zone signature : image si fournie, sinon ligne vide."""
+        if uri:
+            return (f'<div class="sig-line sig-filled">Signature :'
+                    f'<img class="sig-img" src="{uri}" alt="Signature"></div>')
+        return '<div class="sig-line">Signature :</div>'
+
+    _resume_evts = []
+    # ── Photos associées à une ronde / un événement ───────────────────────────
+    _pm = ctx.get('photos_meta') or []
+    _utilisees = set()
+
+    def _photos_pour(kind, num, heure, legende):
+        """Photos dont le nom porte R<n>/E<n> : on privilégie l'heure, sinon le numéro."""
+        sel = []
+        for i, m in enumerate(_pm):
+            if i in _utilisees or m['kind'] != kind:
+                continue
+            ok = (m['heure'] and heure and m['heure'] == heure) or (not m['heure'] and m['num'] == num) \
+                 or (m['heure'] and not heure and m['num'] == num)
+            if ok:
+                sel.append(i)
+        for i in sel:
+            _utilisees.add(i)
+        return _photos_inline_html([_pm[i]['uri'] for i in sel], legende)
+
+    def _norm_h(t):
+        mm = _re2.match(r'^\[?\s*(\d{1,2})\s*[h:]\s*(\d{2})', str(t or ''))
+        return f"{int(mm.group(1))}h{mm.group(2)}" if mm else ''
+
+    def _photos_evt(num, heure):
+        return _photos_pour('E', num, _norm_h(heure), f'Photo(s) — événement de {heure}' if heure and heure != '—' else 'Photo(s) de l\'événement')
+
+    evt_html = _mc_html_events(ctx['evenements_brut'], ctx['parse_type_evt'],
+                               ctx['professionnaliser'], ctx.get('professionnaliser_batch'),
+                               _resume_evts, photos_fn=_photos_evt)
+
+    # ── Textes professionnalisés : description, actions, récapitulatif ───────
+    def _bloc_txt(titre, txt):
+        return (f'<div class="txt-bloc"><div class="txt-lbl">{h(titre)}</div>'
+                f'<div class="txt-val">{h(txt)}</div></div>')
+    _vide = ("", "-", "—", "Non renseigné.", "None")
+    textes_html = ""
+    if str(ctx.get('desc_evt') or '').strip() not in _vide:
+        textes_html += _bloc_txt("Description de l'événement :", ctx['desc_evt'])
+    if str(ctx.get('action_prise') or '').strip() not in _vide:
+        textes_html += _bloc_txt("Actions prises :", ctx['action_prise'])
+    _recap = str(ctx.get('recap') or '').strip()
+    if _recap in _vide:
+        _recap = ("La vacation s'est déroulée sans incident notable. "
+                  "Aucune situation particulière à signaler.")
+    # ── Récapitulatif : nombre d'événements, types, énumération ──────────────
+    # Source 1 : événements structurés ; source 2 : lignes horodatées des textes
+    _liste = [(hr, ty, ds) for hr, ty, ds in _resume_evts]
+    if not _liste:
+        _types_form = [t.strip() for t in str(ctx.get('type_evt') or '').split('|')
+                       if t.strip() and t.strip() != "RAS"]
+        _type_def = _types_form[0] if len(_types_form) == 1 else ""
+        _re_h = _re2.compile(r'^\W*(?:à\s+)?\[?(\d{1,2})\s*[h:]\s*(\d{2})\]?\s*[,:\-–—]?\s*(.*)$', _re2.I)
+        for _src in (ctx.get('desc_evt'), ctx.get('action_prise')):
+            for _ln in str(_src or '').split('\n'):
+                _mh = _re_h.match(_ln.strip())
+                if _mh and _mh.group(3).strip():
+                    _liste.append((f"{int(_mh.group(1)):02d}h{_mh.group(2)}", _type_def,
+                                   _mh.group(3).strip()))
+        _liste.sort(key=lambda e: e[0])
+    else:
+        _types_form = []
+
+    _nb = len(_liste)
+    if not _nb:
+        try:
+            _nb = int(str(ctx.get('nb_incidents') or '0').strip() or 0)
+        except ValueError:
+            _nb = 0
+
+    # Regroupement par type, trié du plus fréquent au moins fréquent
+    _par_type = {}
+    for hr, ty, _ in _liste:
+        _par_type.setdefault(ty or "Non précisé", []).append(hr)
+    for ty in _types_form:
+        _par_type.setdefault(ty, [])
+    _types_tri = sorted(_par_type.items(), key=lambda kv: -len(kv[1]))
+
+    def _resume_court(txt, maxc=110):
+        """Première phrase du texte, raccourcie proprement."""
+        t = " ".join(str(txt or "").split())
+        p = _re2.split(r'(?<=[.!?])\s', t, maxsplit=1)[0]
+        if len(p) > maxc:
+            p = p[:maxc].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+        return p
+
+
+    # Tableau par type
+    if _types_tri:
+        _rows = "".join(
+            f'<tr><td>{h(ty)}</td><td class="c">{len(hrs) if hrs else "—"}</td>'
+            f'<td>{h(", ".join(hrs)) if hrs else "—"}</td></tr>'
+            for ty, hrs in _types_tri)
+        recap_types = (
+            f'<div class="evt-total">Nombre total d\'événements : <strong>{_nb}</strong></div>'
+            '<table class="grid-tbl"><thead><tr><th>Type d\'événement</th>'
+            '<th class="c" style="width:16%">Nombre</th><th style="width:38%">Heures</th></tr></thead>'
+            f'<tbody>{_rows}</tbody></table>')
+    else:
+        recap_types = (f'<div class="evt-total">Nombre total d\'événements : <strong>{_nb}</strong></div>'
+                       if _nb else "")
+
+
+    # Synthèse : texte de l'agent, sinon synthèse cohérente avec les événements
+    _recap_agent = str(ctx.get('recap') or '').strip()
+    _recap_ras = bool(_re2.match(
+        r"^(r\.?a\.?s\.?|rien( de particulier| à signaler)?|aucun incident( à signaler)?|"
+        r"aucun événement( notable)?( à signaler)?)[\s.!]*$", _recap_agent, _re2.I))
+    if _recap_agent in _vide or _recap_ras:
+        # Étude des événements : repérer ceux qui sont notables / graves
+        _MOTS_GRAVES = (r"assistance", r"malaise", r"secours", r"samu", r"pompiers?\b", r"bless",
+                        r"intrusion", r"effraction", r"vols?\b", r"voleurs?\b", r"agress",
+                        r"violen", r"bagarre", r"rixe", r"incendie", r"feux?\b", r"fumée",
+                        r"dégrad", r"vandal", r"police", r"gendarm", r"menace", r"armes?\b",
+                        r"accident", r"évacu", r"alarme", r"stupéfiant",
+                        r"ivresse", r"ivres?\b", r"interpell")
+        def _est_grave(ty, ds):
+            t = f"{ty} {ds}".lower()
+            return any(_re2.search(r'\b' + mot, t) for mot in _MOTS_GRAVES)
+        _graves = [(hr, ty) for hr, ty, ds in _liste if _est_grave(ty, ds)]
+        _nom = lambda ty: _re2.sub(r'^[^A-Za-zÀ-ÿ]+', '', ty or "Événement").strip()
+
+        if not _graves:
+            _recap = "Aucun événement notable à signaler au cours de cette vacation."
+            if _nb:
+                _recap += ((f" Les {_nb} faits consignés relèvent" if _nb > 1
+                            else " Le fait consigné relève")
+                           + " de l'activité courante du poste et "
+                           + ("ont été traités" if _nb > 1 else "a été traité")
+                           + " par l'agent sans difficulté particulière.")
+        else:
+            _k = len(_graves)
+            _lst = " ; ".join(f"{hr} — {_nom(ty)}" for hr, ty in _graves)
+            _recap = (f"La vacation a été marquée par {_k} événement{'s' if _k > 1 else ''} "
+                      f"notable{'s' if _k > 1 else ''} : {_lst}. "
+                      f"{'Ils ont' if _k > 1 else 'Il a'} été pris en charge par l'agent "
+                      "conformément aux consignes du site.")
+            _autres = _nb - _k
+            if _autres > 0:
+                _recap += (f" Les {_autres} autres faits consignés relèvent" if _autres > 1
+                           else " L'autre fait consigné relève") + " de l'activité courante."
+
+    recap_sec = (
+        '<div class="sec-bar"><span class="sec-num">04</span>'
+        '<span class="sec-ttl">Récapitulatif de vacation</span></div>'
+        + '<div class="sub-ttl">Synthèse</div>'
+        + f'<div class="synth">{h(_recap)}</div>'
+    )
+
+    # ── Rondes (section 02, avant les événements) ─────────────────────────────
+    _rt = ctx.get('rondes_txt', '').strip()
+    rondes_sec = ""
+    if _rt not in ("RAS", "Non renseigné.", "", "-"):
+        # Parser les entrées: split sur => ou ▸ ou newline+heure
+        _entries = [e.strip().lstrip('=> ').strip() for e in _re2.split(r'=>+|▸|\n', _rt) if e.strip().lstrip('=> ').strip()]
+        if not _entries:
+            _entries = [_rt]
+        _bullets_html = ''
+        for _n, e in enumerate(_entries, 1):
+            _hh = _norm_h(e)
+            _bullets_html += (
+                f'<div class="ronde-bullet"><span class="ronde-puce">&#x25BA;</span>'
+                f'<span class="ronde-txt">{h(e)}</span></div>'
+                + _photos_pour('R', _n, _hh, f'Photo(s) — ronde de {_hh.replace("h", "h")}' if _hh else 'Photo(s) de la ronde')
+            )
+        rondes_sec = (
+            '<div class="sec-bar"><span class="sec-num">02</span>'
+            '<span class="sec-ttl">RONDES EFFECTUÉES</span></div>'
+            '<div class="ronde-wrap">'
+            f'<div class="ronde-header">Nombre de rondes : <strong>{h(ctx.get("nb_rondes","—"))}</strong></div>'
+            '<div class="ronde-detail-lbl">Détail des rondes :</div>'
+            f'{_bullets_html}'
+            '</div>'
+        )
+
+    # ── Police emoji ─────────────────────────────────────────────────────────
+    _emoji_paths = [
+        '/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf',
+        '/usr/share/fonts/noto/NotoColorEmoji.ttf',
+        '/usr/local/share/fonts/NotoColorEmoji.ttf',
+    ]
+    _emoji_font_url = next((f'file://{p}' for p in _emoji_paths if _os.path.exists(p)), None)
+    _EMOJI_RANGE = (
+        "U+00A9,U+00AE,U+203C,U+2049,U+2122,U+2139,"
+        "U+2194-2199,U+21A9-21AA,U+231A-231B,U+23CF,U+23E9-23F3,U+23F8-23FA,"
+        "U+24C2,U+25AA-25AB,U+25B6,U+25C0,U+25FB-25FE,U+2600-27BF,"
+        "U+2934-2935,U+2B05-2B07,U+2B1B-2B1C,U+2B50,U+2B55,"
+        "U+3030,U+303D,U+3297,U+3299,U+1F004,U+1F0CF,"
+        "U+1F170-1F171,U+1F17E-1F17F,U+1F18E,U+1F191-1F19A,U+1F1E0-1F1FF,"
+        "U+1F201-1F202,U+1F21A,U+1F22F,U+1F232-1F23A,U+1F250-1F251,U+1F300-1FAFF"
+    )
+    _font_face = (
+        f"@font-face{{font-family:'NotoColorEmoji';src:url('{_emoji_font_url}');"
+        f"font-weight:normal;font-style:normal;unicode-range:{_EMOJI_RANGE}}}"
+        if _emoji_font_url else ""
+    )
+    _ef = "Arial,'NotoColorEmoji','Noto Color Emoji','Segoe UI Emoji',sans-serif"
+    logger.info("Emoji font: %s", _emoji_font_url or "NON TROUVÉ")
+
+    # ── Logo embarqué (extrait du template DOCX) ──────────────────────────────
+    _LOGO_B64 = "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"
+    _logo_src = f"data:image/png;base64,{_LOGO_B64}"
+
+    # ── Numéro de section suivant (rondes = 03 seulement si présent) ─────────
+    _sec_evt_num = "02"
+    _sec_ron_num = "03"
+
+    # ── Photos / Annexes (section 05, après le récapitulatif) ────────────────
+    photos_sec = ""
+    _ph = [m['uri'] for i, m in enumerate(_pm) if i not in _utilisees] if _pm else (ctx.get('photos') or [])
+    if _ph:
+        _rows = ""
+        for _i in range(0, len(_ph), 2):
+            _cells = ""
+            for _j in (_i, _i + 1):
+                if _j < len(_ph):
+                    _cells += (f'<td class="photo-cell"><img class="photo-img" src="{_ph[_j]}" alt="Photo {_j+1}">'
+                               f'<div class="photo-cap">Photo {_j+1}</div></td>')
+                else:
+                    _cells += '<td class="photo-cell-vide"></td>'
+            _rows += f'<tr>{_cells}</tr>'
+        photos_sec = (
+            '<div class="sec-bar"><span class="sec-num">05</span>'
+            '<span class="sec-ttl">Photos / Annexes</span></div>'
+            f'<table class="photo-tbl">{_rows}</table>'
+        )
+
+    html_doc = f"""<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+<style>
+{_font_face}
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{font-family:Arial,{_ef};font-size:9pt;color:#222222;background:white;
+      padding:0}}
+@page{{size:A4;margin:10mm 13mm 15mm 13mm;
+  @bottom-left{{content:"Jet Guards — Sécurité Privée | Document officiel | Émis le {h(ctx['date_emission'])}";
+    font-size:6.5pt;color:#9A9A9A;font-family:Arial,sans-serif}}
+  @bottom-right{{content:"Main Courante n° {h(ctx['id_vacation'])}";
+    font-size:6.5pt;color:#C9A84C;font-family:Arial,sans-serif}}
+}}
+
+/* ═══ ENTÊTE PAGE ═══ */
+.page-hdr{{
+  display:flex;align-items:center;
+  padding:10px 0 10px 0;
+  border-bottom:1.5pt solid #C9A84C;
+  margin-bottom:16px
+}}
+.hdr-logo{{height:60px;width:60px;object-fit:contain;margin-right:14px;flex-shrink:0}}
+.hdr-text{{flex:1}}
+.hdr-brand{{font-size:16pt;font-weight:900;color:#1C1C1C;letter-spacing:0.3px;line-height:1.1}}
+.hdr-brand-sub{{font-size:8pt;font-weight:normal;color:#9A9A9A;letter-spacing:1px;text-transform:uppercase}}
+.hdr-doc-type{{font-size:8.5pt;font-weight:bold;color:#555555;margin-top:3px}}
+.hdr-ref{{font-size:8.5pt;color:#9A9A9A;margin-left:auto;text-align:right;white-space:nowrap}}
+
+/* ═══ TITRE PRINCIPAL ═══ */
+.doc-title-wrap{{display:flex;align-items:stretch;margin-bottom:18px}}
+.doc-title-bar{{width:5px;background:#C9A84C;flex-shrink:0;margin-right:12px;border-radius:1px}}
+.doc-title h1{{font-size:23pt;font-weight:900;color:#1C1C1C;line-height:1.15;letter-spacing:-0.3px}}
+.doc-title .doc-sub-type{{font-size:9.5pt;font-weight:bold;color:#1C1C1C;margin-top:4px}}
+.doc-title .doc-sub-site{{font-size:9.5pt;font-weight:bold;color:#C9A84C}}
+.doc-title .doc-date{{font-size:8pt;color:#9A9A9A;font-style:italic;margin-top:3px}}
+
+/* ═══ BARRE DE SECTION ═══ */
+.sec-bar{{
+  display:flex;align-items:stretch;
+  background:#1C1C1C;
+  margin-top:22px;margin-bottom:0;
+  page-break-after:avoid
+}}
+.sec-num{{
+  background:#C9A84C;color:#1C1C1C;
+  font-size:9pt;font-weight:900;
+  padding:6px 10px;min-width:34px;
+  text-align:center;flex-shrink:0
+}}
+.sec-ttl{{
+  color:white;font-size:8.5pt;font-weight:bold;
+  letter-spacing:1.5px;padding:6px 12px;
+  text-transform:uppercase;align-self:center
+}}
+
+/* ═══ TABLEAU INFOS ═══ */
+.info-tbl{{width:100%;border-collapse:collapse;font-size:8.5pt}}
+.info-tbl tr:nth-child(odd) td{{background:#EDE8D5}}
+.info-tbl tr:nth-child(even) td{{background:#F8F6F0}}
+.info-tbl td{{
+  padding:5px 12px;vertical-align:top;
+  border-bottom:0.5pt solid #CCCCCC
+}}
+.tbl-lbl{{font-weight:bold;color:#555555;width:40%;border-right:0.5pt solid #CCCCCC}}
+
+/* ═══ ÉVÉNEMENTS ═══ */
+.evt-block{{margin-top:5px;break-inside:avoid;border:0.5pt solid #CCCCCC}}
+.evt-hdr{{
+  background:#2d2d1a;padding:5px 10px;
+  display:flex;align-items:center;gap:10px
+}}
+.evt-time{{
+  color:#C9A84C;font-weight:bold;font-size:9pt;
+  min-width:50px;font-family:{_ef}
+}}
+.evt-type{{color:white;font-weight:bold;font-size:9pt;font-family:{_ef}}}
+.evt-body{{padding:5px 12px 7px 14px;background:#F8F6F0}}
+.evt-row{{display:flex;gap:8px;margin-top:3px;font-size:8.5pt;align-items:flex-start}}
+.evt-lbl{{font-weight:bold;color:#555555;min-width:80px;flex-shrink:0}}
+.evt-lbl-action{{color:#C9A84C}}
+.evt-val{{color:#222222;flex:1;white-space:pre-line}}
+.ras{{color:#9A9A9A;font-style:italic;padding:7px 12px;font-size:8.5pt;background:#F8F6F0}}
+.txt-bloc{{background:#F8F6F0;padding:7px 14px 9px 14px;margin-top:5px;font-size:8.5pt;
+  border:0.5pt solid #CCCCCC;break-inside:avoid}}
+.txt-lbl{{font-weight:bold;color:#C9A84C;margin-bottom:3px;font-size:9pt}}
+.txt-val{{color:#222222;line-height:1.45;white-space:pre-line}}
+/* ═══ RÉCAPITULATIF ═══ */
+.kpi-row{{display:flex;gap:8px;margin-top:8px;break-inside:avoid}}
+.kpi{{flex:1;background:#F8F6F0;border:0.5pt solid #CCCCCC;border-top:2pt solid #C9A84C;
+  padding:7px 10px;text-align:center}}
+.kpi-val{{font-size:16pt;font-weight:900;color:#1C1C1C;line-height:1.1}}
+.kpi-lbl{{font-size:7pt;color:#555555;text-transform:uppercase;letter-spacing:0.8px;margin-top:2px}}
+.sub-ttl{{font-weight:bold;color:#C9A84C;font-size:9pt;margin:12px 0 4px 0;
+  text-transform:uppercase;letter-spacing:0.8px;page-break-after:avoid}}
+.grid-tbl{{width:100%;border-collapse:collapse;margin-bottom:10px;font-size:8.3pt;break-inside:auto}}
+.grid-tbl th{{background:#2d2d1a;color:white;font-weight:bold;text-align:left;
+  padding:4px 8px;font-size:7.8pt;letter-spacing:0.4px}}
+.grid-tbl td{{padding:4px 8px;border-bottom:0.5pt solid #DDDDDD;vertical-align:top;
+  font-family:{_ef}}}
+.grid-tbl tbody tr:nth-child(odd) td{{background:#F8F6F0}}
+.grid-tbl tr{{break-inside:avoid}}
+.grid-tbl .c{{text-align:center}}
+.grid-tbl .num{{color:#C9A84C;font-weight:bold}}
+.grid-tbl .hr{{font-weight:bold;color:#555555;white-space:nowrap}}
+.evt-total{{background:#EDE8D5;padding:6px 12px;font-size:9pt;color:#1C1C1C;
+  border-bottom:0.5pt solid #CCCCCC}}
+.evt-total strong{{color:#1C1C1C;font-size:10pt}}
+.synth{{background:#F8F6F0;border-left:3pt solid #C9A84C;padding:8px 12px;font-size:8.7pt;
+  line-height:1.5;color:#222222}}
+
+/* ═══ RONDES ═══ */
+.ronde-wrap{{background:#F8F6F0;padding:8px 14px 12px 14px;font-size:8.5pt}}
+.ronde-header{{margin-bottom:6px;color:#555555}}
+.ronde-detail-lbl{{font-weight:bold;color:#C9A84C;margin-bottom:5px;font-size:9pt}}
+.ronde-bullet{{display:flex;gap:9px;padding:2px 0 2px 4px;align-items:baseline}}
+.ronde-puce{{color:#C9A84C;font-weight:bold;flex-shrink:0;font-size:8pt}}
+.ronde-txt{{color:#222222;flex:1}}
+
+/* ═══ PHOTOS ═══ */
+.photo-tbl{{width:100%;border-collapse:separate;border-spacing:8px;margin-top:2px}}
+.photo-cell{{width:50%;vertical-align:top;border:0.5pt solid #CCCCCC;background:#F8F6F0;
+  padding:6px;break-inside:avoid;page-break-inside:avoid}}
+.photo-cell-vide{{width:50%}}
+.photo-tbl tr{{break-inside:avoid;page-break-inside:avoid}}
+.photo-img{{display:block;width:100%;max-height:330px;object-fit:contain}}
+.photo-cap{{font-size:7pt;color:#9A9A9A;text-align:center;margin-top:3px}}
+.iph-wrap{{margin:3px 0 6px 18px;break-inside:avoid;page-break-inside:avoid}}
+.iph-cap{{font-size:7pt;color:#9A9A9A;margin-bottom:2px}}
+.iph-tbl{{border-collapse:separate;border-spacing:4px;width:100%}}
+.iph-cell{{width:33%;vertical-align:top;border:0.5pt solid #CCCCCC;background:#F8F6F0;padding:3px}}
+.iph-cell-vide{{width:33%}}
+.iph-img{{display:block;width:100%;max-height:150px;object-fit:contain}}
+
+/* ═══ SIGNATURES ═══ */
+.sig-section{{
+  margin-top:24px;display:flex;gap:20px;
+  page-break-inside:avoid
+}}
+.sig-box{{flex:1;border:0.5pt solid #CCCCCC;padding:12px 14px;min-height:80px;background:#F8F6F0}}
+.sig-box-title{{
+  font-weight:bold;font-size:8pt;color:#555555;
+  text-transform:uppercase;letter-spacing:0.8px;
+  margin-bottom:8px;border-bottom:0.5pt solid #CCCCCC;
+  padding-bottom:5px
+}}
+.sig-name{{font-size:8.5pt;margin-bottom:3px;color:#222222}}
+.sig-line{{margin-top:28px;font-size:7.5pt;color:#9A9A9A;border-top:0.5pt solid #CCCCCC;padding-top:4px}}
+.sig-filled{{margin-top:10px}}
+.sig-img{{display:block;max-height:90px;max-width:90%;margin-top:4px;object-fit:contain}}
+</style></head><body>
+
+<!-- ═══ ENTÊTE ═══ -->
+<div class="page-hdr">
+  <img class="hdr-logo" src="{_logo_src}" alt="Jet Guards">
+  <div class="hdr-text">
+    <div class="hdr-brand">JET GUARDS <span class="hdr-brand-sub">Sécurité Privée</span></div>
+    <div class="hdr-doc-type">MAIN COURANTE &nbsp; n° {h(ctx['id_vacation'])}</div>
+  </div>
+  <div class="hdr-ref">{h(ctx['id_vacation'])}</div>
+</div>
+
+<!-- ═══ TITRE ═══ -->
+<div class="doc-title-wrap">
+  <div class="doc-title-bar"></div>
+  <div class="doc-title">
+    <h1>MAIN COURANTE</h1>
+    <div style="margin-top:4px">
+      <span class="doc-sub-type">Main Courante n° {h(ctx['id_vacation'])} — </span>
+      <span class="doc-sub-site">{h(ctx['site_nom'])}</span>
+    </div>
+    <div class="doc-date">{h(_dv)} · Émis le {h(ctx['date_emission'])}</div>
+  </div>
+</div>
+
+<!-- ═══ 01 INFORMATIONS GÉNÉRALES ═══ -->
+<div class="sec-bar"><span class="sec-num">01</span><span class="sec-ttl">Informations générales</span></div>
+<table class="info-tbl">
+  <tr><td class="tbl-lbl">Main Courante n°</td><td>{h(ctx['id_vacation'])}</td></tr>
+  <tr><td class="tbl-lbl">Date</td><td>{h(_dv)}</td></tr>
+  <tr><td class="tbl-lbl">Client</td><td>{h(ctx.get('client') or 'Non renseigné')}</td></tr>
+  <tr><td class="tbl-lbl">Site de la mission</td><td>{h(ctx['site_nom'])}</td></tr>
+  <tr><td class="tbl-lbl">Agent(s) intervenant(s)</td><td>{h(ctx['agent_nom'])}</td></tr>
+  <tr><td class="tbl-lbl">Prise de service</td><td>{h(ctx['heure_prise'])}</td></tr>
+  <tr><td class="tbl-lbl">Fin de service</td><td>{h(ctx['heure_fin'])}</td></tr>
+</table>
+
+<!-- ═══ 02 RONDES (optionnel) ═══ -->
+{rondes_sec}
+
+<!-- ═══ 03 ÉVÉNEMENTS ═══ -->
+<div class="sec-bar"><span class="sec-num">03</span><span class="sec-ttl">Événements de la vacation</span></div>
+{recap_types}
+{evt_html}
+{textes_html}
+
+<!-- ═══ 04 RÉCAPITULATIF ═══ -->
+{recap_sec}
+
+<!-- ═══ 05 PHOTOS (optionnel) ═══ -->
+{photos_sec}
+
+<!-- ═══ SIGNATURES ═══ -->
+<div class="sig-section">
+  <div class="sig-box">
+    <div class="sig-box-title">Visa de l'agent</div>
+    <div class="sig-name">Nom : {h(ctx['agent_nom'])}</div>
+    <div class="sig-name">Date : {h(_dv)}</div>
+    {_sig_html(ctx.get('sig_agent'))}
+  </div>
+  <div class="sig-box">
+    <div class="sig-box-title">☑ Rapport validé</div>
+    <div class="sig-name"{'' if ctx.get('valide_par') else ' style="color:#9A9A9A"'}>Validé par : {h(ctx.get('valide_par') or '')}</div>
+    <div class="sig-name"{'' if ctx.get('date_validation') else ' style="color:#9A9A9A"'}>Date : {h(ctx.get('date_validation') or '')}</div>
+    {_sig_html(ctx.get('sig_resp'))}
+  </div>
+</div>
+<p style="margin-top:10px;font-size:6.5pt;color:#9A9A9A;font-style:italic;text-align:center">
+Document officiel transmis au client concerné par la mission — Jet Guards Sécurité Privée © {h(ctx['date_emission'])[-4:]}
+</p>
+</body></html>"""
+
+    try:
+        import weasyprint
+        pdf_out = ctx['out_dir'] / ctx['filename_pdf']
+        weasyprint.HTML(string=html_doc, base_url='file:///').write_pdf(str(pdf_out))
+        logger.info("✅ PDF Main Courante WeasyPrint (emoji=%s): %s",
+                    "OUI" if _emoji_font_url else "NON", ctx['filename_pdf'])
+        return pdf_out
+    except Exception as e:
+        logger.error("Erreur WeasyPrint MC: %s", e, exc_info=True)
         return None
 
 
@@ -383,8 +1130,15 @@ def corriger_table_signatures(doc):
 @app.route("/generer-rapport", methods=["POST"])
 def generer_rapport():
     try:
-        data = request.json
-        if not data or "intervention" not in data:
+        data = dict(request.form) if request.form else None
+        if not data:
+            raw_body = request.get_data(as_text=True).strip()
+            data = json.loads(raw_body, strict=False) if raw_body else None
+        if not data:
+            return jsonify({"error": "Données manquantes"}), 400
+        data = {k: (v[0] if isinstance(v, list) and len(v) == 1 else v)
+                for k, v in data.items()}
+        if "intervention" not in data:
             return jsonify({"error": "Données manquantes"}), 400
 
         inter    = data["intervention"]
@@ -799,34 +1553,404 @@ def generer_rapport():
 def generer_main_courante():
     """Génère un rapport PDF Main Courante pour ADS — Bourg-la-Reine."""
     try:
-        data = request.json
+        data = dict(request.form) if request.form else None
+        if not data:
+            raw_body = request.get_data(as_text=True).strip()
+            data = json.loads(raw_body, strict=False) if raw_body else None
         if not data:
             return jsonify({"error": "Données manquantes"}), 400
+
+        # Aplatit les listes (form-data retourne des listes de 1 élément)
+        data = {k: (v[0] if isinstance(v, list) and len(v) == 1 else v)
+                for k, v in data.items()}
+
+        # ── Validation : superviseur, date, signatures ─────────────────────
+        def _image_data_uri(cle):
+            """Signature reçue en base64 (champ texte) ou en fichier (multipart) → data URI.
+            Make envoie parfois le fichier avec toString(data;"base64"), ce qui
+            donne des octets base64 dans request.files au lieu de binaire brut.
+            On détecte et on décode automatiquement.
+            """
+            brut = None
+            # 1) Fichier multipart
+            if cle in request.files:
+                brut = request.files[cle].read()
+                logger.info("Signature %s : lu depuis request.files (%d octets)", cle, len(brut) if brut else 0)
+            # 2) Champ texte form-data
+            if not brut:
+                b64 = str(data.get(cle, "") or "").strip()
+                if "," in b64[:80] and b64.startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                if len(b64) >= 100:
+                    try:
+                        brut = base64.b64decode(b64)
+                        logger.info("Signature %s : décodé depuis form-data base64 (%d octets)", cle, len(brut))
+                    except Exception:
+                        brut = None
+            if not brut:
+                logger.warning("Signature %s : aucune donnée reçue", cle)
+                return ""
+            # Vérification magic bytes
+            if brut[:4] == b'\x89PNG':
+                mime = "image/png"
+            elif brut[:2] == b'\xff\xd8':
+                mime = "image/jpeg"
+            else:
+                # Make envoie toString(data;"base64") → le fichier contient du
+                # texte base64 au lieu de binaire. On tente un décodage.
+                logger.info("Signature %s : magic bytes inconnus (%s), tentative décodage base64…",
+                            cle, brut[:8])
+                try:
+                    decoded = base64.b64decode(brut)
+                    if decoded[:4] == b'\x89PNG':
+                        mime = "image/png"
+                        brut = decoded
+                        logger.info("✅ Signature %s : base64→PNG décodé (%d octets)", cle, len(brut))
+                    elif decoded[:2] == b'\xff\xd8':
+                        mime = "image/jpeg"
+                        brut = decoded
+                        logger.info("✅ Signature %s : base64→JPEG décodé (%d octets)", cle, len(brut))
+                    else:
+                        logger.warning("Signature %s ignorée : format non PNG/JPEG même après décodage base64", cle)
+                        return ""
+                except Exception as e:
+                    logger.warning("Signature %s ignorée : format non PNG/JPEG et échec décodage base64 (%s)", cle, e)
+                    return ""
+            logger.info("✅ Signature %s reçue (%d octets, %s)", cle, len(brut), mime)
+            return f"data:{mime};base64," + base64.b64encode(brut).decode()
+
+        sig_agent_uri = _image_data_uri("sig_agent")
+        sig_resp_uri  = _image_data_uri("sig_responsable")
+        _pu_raw = data.get("photos_urls", "")
+        logger.info("Photos : champ photos_urls reçu = %d caractères, %d lien(s) http (clés reçues : %s)",
+                    len(_pu_raw or ""), (_pu_raw or "").count("http"), ", ".join(sorted(data.keys()))[:300])
+        photos_meta   = _telecharger_photos(_pu_raw, noms=data.get("photos_noms", ""), with_meta=True)
+        photos_uris   = [m['uri'] for m in photos_meta]
+        logger.info("Photos associées : %s", [(m['kind'], m['num'], m['heure']) for m in photos_meta])
+        valide_par    = str(data.get("valide_par", "") or "").strip()
+        _dv_raw       = str(data.get("date_validation", "") or "").strip()
+        date_validation_txt = ""
+        if _dv_raw:
+            date_validation_txt = _dv_raw[:10]
+            for _fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+                try:
+                    date_validation_txt = datetime.strptime(_dv_raw[:10], _fmt).strftime("%d-%m-%Y")
+                    break
+                except ValueError:
+                    pass
 
         # ── Extraction des champs ──────────────────────────────────────────
         agent_nom     = data.get("agent",               "Non renseigné")
         site_nom      = data.get("site",                "ADS — Bourg-la-Reine")
-        id_vacation   = data.get("id_vacation",         "VAC-001")
+        id_vacation   = data.get("id_vacation",         "MC-001")
         date_vacation = data.get("date_vacation",       "")
-        heure_prise   = data.get("heure_prise_service", "")
-        heure_fin     = data.get("heure_fin",           "")
+        def _heure(val):
+            """Extrait une heure propre depuis une valeur brute (string, liste, dict JSON)."""
+            import re as _rh
+            v = str(val or "").strip()
+            # Cas liste/dict JSON envoyé par Make : '[{"plain_text":"03:00"}]'
+            if v.startswith("[") or v.startswith("{"):
+                try:
+                    import json as _j
+                    parsed = _j.loads(v)
+                    if isinstance(parsed, list) and parsed:
+                        v = str(parsed[0].get("plain_text", "") or parsed[0].get("text", {}).get("content", ""))
+                    elif isinstance(parsed, dict):
+                        v = str(parsed.get("plain_text", "") or "")
+                except Exception:
+                    pass
+            # Normalise HH:MM → HHhMM si souhaité, sinon retourne tel quel
+            m = _rh.search(r'(\d{1,2})[h:](\d{2})', v)
+            if m:
+                return m.group(1) + "h" + m.group(2)
+            return v or ""
+
+        heure_prise   = _heure(data.get("heure_prise_service", ""))
+        heure_fin     = _heure(data.get("heure_fin",           ""))
         nb_rondes     = str(data.get("nombre_rondes",   "0"))
         rondes_txt    = clean(data.get("rondes",        ""))
-        type_evt      = data.get("type_evenement",      "RAS")
+        def _parse_type_evt(val):
+            """Parse type_evenement → labels avec emoji réels (pour WeasyPrint HTML)."""
+            import json as _jt, re as _rt
+            v = str(val or "").strip()
+            if not v or v in ("None", "null", "[]", ""):
+                return "RAS"
+            # Cas Make : {"id":"..." / "name":"🚑 Assistance" / "color":"..."} / {...}
+            names = _rt.findall(r'"name"\s*[:/]\s*"([^"]*)"', v)
+            if not names and v.startswith("["):
+                try:
+                    items = _jt.loads(v)
+                    names = [str(i.get("name", "") or i) for i in items if i]
+                except Exception:
+                    pass
+            if not names:
+                # string brute séparée par , ou ;
+                names = _rt.split(r'\s*[,;/]\s*', v)
+            # Nettoyer : supprimer emoji SMP et espaces superflus
+            # Pour WeasyPrint HTML : conserver les emoji, ne plus préfixer par ►
+            cleaned = []
+            for n in names:
+                label = n.strip()
+                if label and label not in ("None", "null"):
+                    cleaned.append(label)
+            return "  |  ".join(cleaned) if cleaned else "RAS"
+
+        def _professionnaliser_base(txt):
+            """Nettoyage typographique + corrections françaises fréquentes."""
+            import re as _rp
+            if not txt:
+                return txt
+            # Corrections de mots courants en langage agent
+            remplacements = [
+                (r'\bca\b',            'cela'),
+                (r'\bc\'est\b',        "c'est"),
+                (r'\by\'a\b',          "il y a"),
+                (r'\by a\b',           'il y a'),
+                (r'\bqd\b',            'quand'),
+                (r'\bpq\b',            'pourquoi'),
+                (r'\bkoi\b',           'quoi'),
+                (r'\bpas de pb\b',     'pas de problème'),
+                (r'\bpb\b',            'problème'),
+                (r'\bds\b',            'dans'),
+                (r'\btt\b',            'tout'),
+                (r'\bpas de soucis\b', 'sans incident'),
+                (r'\bRAS\b',           'Rien à signaler'),
+                (r'\bkm\b',            'km'),
+                (r'\bh\b(?=\d)',        'h'),
+            ]
+            for pat, repl in remplacements:
+                txt = _rp.sub(pat, repl, txt, flags=_rp.IGNORECASE)
+            # Nettoyage ponctuation / espaces
+            txt = _rp.sub(r' {2,}', ' ', txt)
+            txt = _rp.sub(r' *(\.)\s*', r'. ', txt)
+            txt = txt.replace(" ,", ",").replace(" ;", ";")
+            txt = _rp.sub(r'\.{2,}', '.', txt)
+            # Majuscule après point et en début
+            def _cap(m): return m.group(0).upper()
+            txt = _rp.sub(r'(?<=\. )[a-zàâéèêëîïôùûü]', _cap, txt)
+            txt = _rp.sub(r'(?<=\! )[a-zàâéèêëîïôùûü]', _cap, txt)
+            if txt and txt[0].islower():
+                txt = txt[0].upper() + txt[1:]
+            txt = txt.strip()
+            if txt and txt[-1] not in '.!?':
+                txt += '.'
+            return txt
+
+        def _professionnaliser(txt):
+            """Proxy vers _professionnaliser_batch pour un seul texte."""
+            if not txt or txt.strip() in ("", "-", "Non renseigné."):
+                return txt
+            results = _professionnaliser_batch([txt])
+            return results[0]
+
+        def _professionnaliser_batch(textes):
+            """Réécriture groupée : 1 seul appel API pour N textes → Gemini → Anthropic → local.
+            Retourne une liste de même longueur que textes."""
+            import urllib.request as _ur, urllib.error as _ue, time as _time
+            # Filtrer les textes vides (on les passe directement)
+            indices_actifs = [i for i, t in enumerate(textes)
+                              if t and t.strip() not in ("", "-", "Non renseigné.")]
+            resultats = list(textes)  # copie, sera modifiée pour les indices actifs
+
+            if not indices_actifs:
+                return resultats
+
+            textes_actifs = [textes[i] for i in indices_actifs]
+            n = len(textes_actifs)
+
+            SYSTEM = (
+                "Tu es rédacteur de rapports officiels pour une société de sécurité privée (Jet Guards). "
+                "Réécris chaque note d'agent en français professionnel, sobre et factuel. "
+                "RÈGLES ABSOLUES :\n"
+                "- Garde la voix de l'agent qui rédige : si la note est écrite à la première personne "
+                "(j'ai, je suis intervenu), reste à la première personne du singulier ; "
+                "n'écris JAMAIS 'l'agent a…' ni 'l'agent' pour désigner l'auteur de la note. "
+                "Sinon, tournures impersonnelles sans sujet 'l'agent'\n"
+                "- Conserve TOUS les faits, heures, lieux et noms : ne supprime rien, n'invente rien\n"
+                "- Corrige orthographe et grammaire sans changer le sens\n"
+                "- Style rapport officiel : phrases courtes, ton neutre, verbes à l'indicatif passé\n"
+                "- RAS / rien à signaler → 'Aucun incident à signaler'\n"
+                "- Un texte horodaté (plusieurs heures) reste UN SEUL texte : "
+                "une ligne par heure, lignes séparées par \\n, sans numérotation\n"
+                "- Ne numérote jamais les lignes à l'intérieur d'un texte\n\n"
+                "FORMAT DE RÉPONSE : uniquement un objet JSON, sans commentaire ni markdown :\n"
+                '{"textes": [{"id": 0, "texte": "texte 0 réécrit"}, {"id": 1, "texte": "texte 1 réécrit"}, ...]}\n'
+                "Chaque texte reçu a un id : renvoie EXACTEMENT un élément par id, avec le même id. "
+                "Ne mélange jamais le contenu de deux textes.\n\n"
+                "EXEMPLES :\n"
+                "Entrée : 'j ai vu un mec louche qui rodait devant l entrée'\n"
+                "Sortie : 'J'ai observé un individu au comportement suspect devant l'entrée du site.'\n\n"
+                "Entrée : 'ronde faite, ras'\n"
+                "Sortie : 'Ronde effectuée. Aucun incident à signaler.'"
+            )
+            # Construire le prompt groupé (textes fournis en JSON pour éviter toute confusion)
+            prompt_items = json.dumps(
+                {"textes": [{"id": k, "texte": t} for k, t in enumerate(textes_actifs)]},
+                ensure_ascii=False)
+            prompt = SYSTEM + f"\n\nRéécris ces {n} texte(s) :\n" + prompt_items
+
+            def _parse_batch_response(raw, n):
+                """Parse la réponse JSON {"textes": [...]} ; repli sur '1| texte'."""
+                raw = (raw or "").strip()
+                # 1) JSON
+                try:
+                    js = raw[raw.index("{"): raw.rindex("}") + 1]
+                    lst = json.loads(js).get("textes", [])
+                    if (isinstance(lst, list) and len(lst) == n
+                            and all(isinstance(e, dict) and "id" in e for e in lst)
+                            and sorted(int(e["id"]) for e in lst) == list(range(n))):
+                        par_id = {int(e["id"]): str(e.get("texte", "")) for e in lst}
+                        res = [re.sub(r'(?m)^\s*\d+\s*\|\s*', '', par_id[i]).strip(' "«»')
+                               for i in range(n)]
+                        # Garde-fou : deux entrées différentes ne peuvent pas donner la même sortie
+                        for i in range(n):
+                            if res[i] and any(j != i and res[j] == res[i]
+                                              and textes_actifs[j] != textes_actifs[i]
+                                              for j in range(n)):
+                                logger.warning("Groq : sortie dupliquée pour l'élément %d, texte d'origine conservé", i)
+                                res[i] = textes_actifs[i]
+                        return res
+                    if isinstance(lst, list) and len(lst) == n and all(isinstance(e, str) for e in lst):
+                        return [re.sub(r'(?m)^\s*\d+\s*\|\s*', '', t).strip(' "«»') for t in lst]
+                    logger.warning("Groq JSON: format inattendu (%d éléments, attendu %d)", len(lst), n)
+                except Exception:
+                    pass
+                # 2) Repli : format numéroté
+                raw = raw.replace("**", "")
+                parsed = {}
+                cur = None
+                for line in raw.split("\n"):
+                    s = line.strip()
+                    if not s:
+                        continue
+                    m = re.match(r'^(\d+)\s*[\|\.\)\:\-–]\s*(.*)', s)
+                    if m and 1 <= int(m.group(1)) <= n:
+                        cur = int(m.group(1)) - 1
+                        parsed[cur] = m.group(2).strip()
+                    elif cur is not None:
+                        parsed[cur] = (parsed[cur] + " " + s).strip()  # texte sur plusieurs lignes
+                if n == 1 and not parsed.get(0) and raw:
+                    parsed[0] = raw  # 1 seul texte sans numéro → on prend tout
+                return [parsed.get(i, "").strip(' "«»') for i in range(n)]
+
+            # ── 1. Groq ─────────────────────────────────────────────────────
+            groq_key = os.environ.get("GROQ_API_KEY", "")
+            # Modèle mémorisé d'abord, puis modèles disponibles ; 404 → suivant
+            groq_models = []
+            for m in (_GROQ_STATE["model"], os.environ.get("GROQ_MODEL", ""),
+                      "openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+                if m and m not in groq_models:
+                    groq_models.append(m)
+            for groq_model in (groq_models if groq_key else []):
+                try:
+                    body_req = {
+                        "model": groq_model,
+                        "messages": [
+                            {"role": "system", "content": SYSTEM},
+                            {"role": "user", "content": f"Réécris ces {n} texte(s) :\n" + prompt_items}
+                        ],
+                        # marge large : les modèles gpt-oss consomment des tokens pour raisonner
+                        "max_tokens": 1500 + 400 * n,
+                        "temperature": 0.2,
+                    }
+                    if "gpt-oss" in groq_model:
+                        body_req["reasoning_effort"] = "low"
+                    req = _ur.Request(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        data=json.dumps(body_req).encode(),
+                        headers={"Authorization": f"Bearer {groq_key}",
+                                 "Content-Type": "application/json",
+                                 "User-Agent": "python-httpx/0.27.0"}
+                    )
+                    with _ur.urlopen(req, timeout=20) as resp:
+                        result = json.loads(resp.read())
+                    raw = (result["choices"][0]["message"].get("content") or "").strip()
+                    batch_results = _parse_batch_response(raw, n)
+                    nb_ok = sum(1 for r in batch_results if r)
+                    _GROQ_STATE["model"] = groq_model
+                    logger.info("Groq batch OK model=%s (%d/%d textes réécrits)", groq_model, nb_ok, n)
+                    if nb_ok < n:
+                        logger.warning("Groq réponse incomplète, brut: %s", raw[:400])
+                    for i, idx in enumerate(indices_actifs):
+                        r = batch_results[i]
+                        resultats[idx] = r if r else _professionnaliser_base(textes_actifs[i])
+                    return resultats
+                except _ur.HTTPError as e:
+                    body = e.read().decode("utf-8", errors="replace")
+                    logger.error("Groq HTTP %s model=%s | body: %s", e.code, groq_model, body[:200])
+                    if e.code in (400, 404):
+                        if _GROQ_STATE["model"] == groq_model:
+                            _GROQ_STATE["model"] = None
+                        continue  # modèle inexistant/refusé → essayer le suivant
+                    break  # quota/auth → fallback
+                except Exception as e:
+                    logger.error("Groq error model=%s: %s", groq_model, e)
+                    break
+
+            # ── 2. Nettoyage local pour tous ─────────────────────────────────
+            logger.warning("Fallback local pour %d textes", n)
+            for i, idx in enumerate(indices_actifs):
+                resultats[idx] = _professionnaliser_base(textes_actifs[i])
+            return resultats
+
+        def _parse_log_horodaté(texte):
+            """Transforme un log [HH:MM] en blocs structurés mc_bloc_evenement."""
+            import re as _rl
+            if not texte or texte.strip() in ("", "-", "Non renseigné."):
+                return ""
+            # Découpe sur les timestamps [HH:MM] ou [HHhMM]
+            segments = _rl.split(r'\[(\d{1,2}[h:]\d{2})\]\s*', texte.strip())
+            if len(segments) < 3:
+                return ""  # pas de structure horodatée → pas de bloc
+            blocs = ""
+            # segments = [texte_avant, heure1, texte1, heure2, texte2, ...]
+            i = 1
+            while i + 1 < len(segments):
+                heure = segments[i].replace(":", "h")
+                contenu = segments[i + 1].strip()
+                blocs += mc_bloc_evenement(heure, "", contenu, "—")
+                i += 2
+            return blocs
+
+        type_evt      = _parse_type_evt(data.get("type_evenement", "RAS"))
         evenements    = clean(data.get("evenements_notables",    ""))
         nb_incidents  = str(data.get("nb_incidents",    "0"))
-        desc_evt      = clean(data.get("description_evenement",  ""))
-        action_prise  = clean(data.get("action_prise",  ""))
-        recap         = clean(data.get("recap_fin_vacation", ""))
+        desc_evt_raw   = str(data.get("description_evenement",  "") or "").strip()
+        action_prise_raw = str(data.get("action_prise",  "") or "").strip()
+        recap_raw      = str(data.get("recap_fin_vacation", "") or "").strip()
+        # 1 seul appel API pour les 3 textes (évite le rate limit 5 req/min)
+        # Rondes : seuls les commentaires autres que "RAS" sont réécrits (heures conservées)
+        _ronde_parts = _decouper_rondes(rondes_txt)
+        _idx_ronde = [i for i, (_h, _c) in enumerate(_ronde_parts) if _h and not _est_ras(_c)]
+        _batch = _professionnaliser_batch(
+            [clean(desc_evt_raw), clean(action_prise_raw), clean(recap_raw)]
+            + [_ronde_parts[i][1] for i in _idx_ronde])
+        desc_evt, action_prise, recap = _batch[0], _batch[1], _batch[2]
+        for _k, _i in enumerate(_idx_ronde):
+            _nouv = (_batch[3 + _k] or "").strip()
+            if _nouv:
+                _ronde_parts[_i] = (_ronde_parts[_i][0], _nouv)
+        rondes_txt = _recomposer_rondes(_ronde_parts, rondes_txt)
         statut        = data.get("statut",  "Terminé")
         resolu_raw    = data.get("resolu",  "Oui")
+        client_ent    = clean(data.get("client_entreprise", "") or data.get("client", ""))
+        carte_pro     = data.get("carte_professionnelle", "") or data.get("carte_pro", "")
 
         date_str      = formater_date(date_vacation) if date_vacation else datetime.now().strftime("%d/%m/%Y")
         date_emission = datetime.now().strftime("%d/%m/%Y")
         date_fichier  = datetime.now().strftime("%Y-%m-%d")
 
-        filename_docx = "MC_ADS_BLR_" + id_vacation + "_" + date_fichier + ".docx"
-        filename_pdf  = "MC_ADS_BLR_" + id_vacation + "_" + date_fichier + ".pdf"
+        # Nom du fichier : "Main Courante JJ-MM-AAAA Site" (caractères interdits retirés)
+        _site_fic = re.sub(r'[\\/:*?"<>|]+', ' ', str(site_nom or '')).strip()
+        _site_fic = re.sub(r'\s+', ' ', _site_fic) or "Site"
+        try:
+            _date_fic = datetime.strptime(str(date_vacation)[:10], "%Y-%m-%d").strftime("%d-%m-%Y")
+        except Exception:
+            _date_fic = datetime.now().strftime("%d-%m-%Y")
+        _vac_fic = re.sub(r'[\\/:*?"<>|]+', '', str(id_vacation or '')).strip()
+        nom_base_mc   = f"Main Courante {_date_fic} {_site_fic}" + (f" {_vac_fic}" if _vac_fic else "")
+        filename_docx = nom_base_mc + ".docx"
+        filename_pdf  = nom_base_mc + ".pdf"
 
         logger.info("Génération Main Courante " + id_vacation + " -> " + filename_pdf)
 
@@ -856,6 +1980,23 @@ def generer_main_courante():
         doc = doc.replace("RAPPORT D&apos;INTERVENTION", "MAIN COURANTE")
         doc = doc.replace("RAPPORT D'INTERVENTION",      "MAIN COURANTE")
 
+        # Supprimer la section "INFORMATIONS GÉNÉRALES" du template (doublon avec notre section_01)
+        import re as _re
+        _found = False
+        for _term in ["INFORMATIONS G", "INFORMATIONS GÉN", "01 INFORMATIONS"]:
+            _pos = doc.find(_term)
+            if _pos > 0:
+                # Remonter jusqu'au début du <w:p ...>
+                _p_start = doc.rfind("<w:p ", 0, _pos)
+                if _p_start < 0:
+                    _p_start = doc.rfind("<w:p>", 0, _pos)
+                # Descendre jusqu'à la fin du <w:tbl> suivant (table Informations)
+                _tbl_end = doc.find("</w:tbl>", _pos)
+                if _p_start > 0 and _tbl_end > 0:
+                    doc = doc[:_p_start] + doc[_tbl_end + len("</w:tbl>"):]
+                    _found = True
+                break
+
         # Label Client → ADS
         pos_client_label = doc.find(">Client<")
         if pos_client_label > 0:
@@ -865,15 +2006,24 @@ def generer_main_courante():
 
         # ── Helpers locaux de mise en forme ───────────────────────────────
         def mc_titre_section(numero, titre_txt):
+            # Numéro en or sur fond anthracite (badge), titre en blanc
+            rpr_num = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:b/><w:color w:val="C9A84C"/>'
+                '<w:shd w:val="clear" w:color="C9A84C" w:fill="C9A84C"/>'
+                '<w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>'
+            )
+            rpr_titre = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:b/><w:color w:val="FFFFFF"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>'
+            )
             return (
                 '<w:p><w:pPr><w:spacing w:before="240" w:after="120"/>'
-                '<w:shd w:val="clear" w:color="auto" w:fill="111111"/>'
+                '<w:shd w:val="clear" w:color="auto" w:fill="2C2C2C"/>'
                 '</w:pPr>'
-                '<w:r><w:rPr>'
-                '<w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
-                '<w:b/><w:color w:val="FFFFFF"/><w:sz w:val="20"/><w:szCs w:val="20"/>'
-                '</w:rPr>'
-                '<w:t xml:space="preserve"> ' + str(numero) + '  ' + titre_txt.upper() + '</w:t></w:r></w:p>'
+                '<w:r>' + rpr_num + '<w:t xml:space="preserve"> ' + str(numero) + ' </w:t></w:r>'
+                '<w:r>' + rpr_titre + '<w:t xml:space="preserve"> ' + titre_txt.upper() + '</w:t></w:r>'
+                '</w:p>'
             )
 
         def mc_ligne(label, valeur):
@@ -906,9 +2056,15 @@ def generer_main_courante():
             c1 = ('<w:tc>' + cell_pr1 +
                   '<w:p>' + para_ppr + '<w:r>' + rpr_label +
                   '<w:t xml:space="preserve">' + esc(label) + '</w:t></w:r></w:p></w:tc>')
+            rpr_val_emoji = (
+                '<w:rPr><w:rFonts w:ascii="Noto Color Emoji" w:hAnsi="Noto Color Emoji"'
+                ' w:cs="Noto Color Emoji" w:eastAsia="Noto Color Emoji"/>'
+                '<w:color w:val="111111"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+            )
             c2 = ('<w:tc>' + cell_pr2 +
-                  '<w:p>' + para_ppr + '<w:r>' + rpr_val +
-                  '<w:t xml:space="preserve">' + esc(str(valeur)) + '</w:t></w:r></w:p></w:tc>')
+                  '<w:p>' + para_ppr +
+                  _runs_emoji_split(str(valeur), rpr_val, rpr_val_emoji) +
+                  '</w:p></w:tc>')
             return ('<w:tr><w:trPr><w:trHeight w:val="360" w:hRule="atLeast"/></w:trPr>'
                     + c1 + c2 + '</w:tr>')
 
@@ -936,25 +2092,136 @@ def generer_main_courante():
                 + rows + '</w:tbl>'
             )
 
+        def mc_bloc_evenement(heure, type_evt_txt, description, action):
+            """Affiche un événement structuré : en-tête heure/type, description, action."""
+            # Supprimer les emoji SMP (non rendus par LibreOffice) — garder le texte label
+            type_clean = _strip_emoji(type_evt_txt).strip()
+            if type_clean and not type_clean.startswith("►"):
+                type_clean = "► " + type_clean
+            # En-tête de l'événement : fond gris foncé, heure en or, type en blanc
+            rpr_heure = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:b/><w:color w:val="C9A84C"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+            )
+            rpr_type = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:b/><w:color w:val="FFFFFF"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+            )
+            header = (
+                '<w:p><w:pPr><w:spacing w:before="160" w:after="60"/>'
+                '<w:shd w:val="clear" w:color="auto" w:fill="3D3D3D"/>'
+                '<w:ind w:left="80" w:right="80"/></w:pPr>'
+                '<w:r>' + rpr_heure + '<w:t xml:space="preserve"> ' + esc(heure) + '  </w:t></w:r>'
+                '<w:r>' + rpr_type + '<w:t xml:space="preserve">' + esc(type_clean) + ' </w:t></w:r>'
+                '</w:p>'
+            )
+            # Description
+            rpr_desc_label = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:b/><w:i/><w:color w:val="555555"/><w:sz w:val="17"/><w:szCs w:val="17"/></w:rPr>'
+            )
+            rpr_desc_val = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:color w:val="222222"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+            )
+            desc_para = (
+                '<w:p><w:pPr><w:spacing w:before="60" w:after="40"/>'
+                '<w:ind w:left="120" w:right="80"/></w:pPr>'
+                '<w:r>' + rpr_desc_label + '<w:t xml:space="preserve">Description : </w:t></w:r>'
+                '<w:r>' + rpr_desc_val   + '<w:t xml:space="preserve">' + esc(description.strip() or "—") + '</w:t></w:r>'
+                '</w:p>'
+            )
+            # Action
+            rpr_action_label = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:b/><w:color w:val="C9A84C"/><w:sz w:val="17"/><w:szCs w:val="17"/></w:rPr>'
+            )
+            rpr_action_val = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:color w:val="222222"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+            )
+            action_para = (
+                '<w:p><w:pPr><w:spacing w:before="40" w:after="120"/>'
+                '<w:ind w:left="120" w:right="80"/></w:pPr>'
+                '<w:r>' + rpr_action_label + '<w:t xml:space="preserve">Action : </w:t></w:r>'
+                '<w:r>' + rpr_action_val   + '<w:t xml:space="preserve">' + esc(action.strip() or "—") + '</w:t></w:r>'
+                '</w:p>'
+            )
+            return header + desc_para + action_para
+
+        def mc_evenements_structures(texte_brut):
+            """Parse le texte brut des événements (séparés par =>) et génère des blocs structurés."""
+            import re as _re
+            if not texte_brut or texte_brut.strip() in ("RAS", "Non renseigné.", "", "-"):
+                return make_para("Aucun événement notable à signaler au cours de cette vacation.", SP_140)
+            # Découpe par "=>"
+            items = [e.strip() for e in _re.split(r'=>+', texte_brut) if e.strip()]
+            blocs = ""
+            for item in items:
+                # Sépare description et action sur "→" ou "->"
+                parts_action = _re.split(r'→|->', item, maxsplit=1)
+                main_part = parts_action[0].strip()
+                action_txt = parts_action[1].strip() if len(parts_action) > 1 else "—"
+                # Sépare heure+type de la description sur " — " (tiret cadratin)
+                parts_desc = _re.split(r' — | - ', main_part, maxsplit=1)
+                entete = parts_desc[0].strip()
+                desc_txt = parts_desc[1].strip() if len(parts_desc) > 1 else "—"
+                # Extrait l'heure (format HH:MM ou H:MM) depuis l'entête
+                m = _re.match(r'^(\d{1,2}h\d{2}|\d{1,2}:\d{2})\s*:?\s*(.*)', entete)
+                if m:
+                    heure = m.group(1)
+                    type_txt = m.group(2).strip()
+                else:
+                    heure = ""
+                    type_txt = entete
+                blocs += mc_bloc_evenement(heure, type_txt, desc_txt, action_txt)
+            return blocs
+
         def mc_sous_titre_texte(label, contenu, sp_avant="200"):
             rpr_sous = (
                 '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
-                '<w:b/><w:color w:val="555555"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+                '<w:b/><w:color w:val="C9A84C"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
             )
             st = ('<w:p><w:pPr><w:spacing w:before="' + sp_avant + '" w:after="60"/></w:pPr>'
                   '<w:r>' + rpr_sous + '<w:t xml:space="preserve">' + esc(label) + '</w:t></w:r></w:p>')
-            paras = [p.strip() for p in contenu.split("\n\n") if p.strip()] if contenu else ["—"]
+            if not contenu:
+                return st  # label seul, pas de corps
+            paras = [p.strip() for p in contenu.split("\n\n") if p.strip()]
+            if not paras:
+                return st
             corps = "".join(make_para(p, SP_140) for p in paras)
             return st + corps
+
+        def mc_rondes_par_ligne(texte_brut):
+            """Affiche chaque ronde sur sa propre ligne (séparées par =>)."""
+            import re as _re2
+            if not texte_brut or texte_brut.strip() in ("", "—"):
+                return make_para("Aucun détail renseigné.", SP_140)
+            items = [e.strip() for e in _re2.split(r'=>+', texte_brut) if e.strip()]
+            if not items:
+                return make_para(texte_brut, SP_140)
+            rpr_ronde = (
+                '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
+                '<w:color w:val="222222"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+            )
+            result = ""
+            for item in items:
+                result += (
+                    '<w:p><w:pPr><w:spacing w:before="60" w:after="60"/>'
+                    '<w:ind w:left="120"/></w:pPr>'
+                    '<w:r>' + rpr_ronde + '<w:t xml:space="preserve">▸  ' + esc(item) + '</w:t></w:r>'
+                    '</w:p>'
+                )
+            return result
 
         # ── Badge résolution ──────────────────────────────────────────────
         resolu_norm = str(resolu_raw).strip().lower()
         if resolu_norm in ("oui", "yes", "true", "1", "résolu"):
             badge_col = "00B050"
-            badge_txt = "✅ Résolu"
+            badge_txt = "✓  Résolu"        # ✓ (Arial-safe)
         else:
             badge_col = "C00000"
-            badge_txt = "⚠️ Non résolu"
+            badge_txt = "✗  Non résolu"   # ✗ (Arial-safe)
 
         rpr_badge = (
             '<w:rPr><w:rFonts w:ascii="Arial" w:cs="Arial" w:hAnsi="Arial"/>'
@@ -969,42 +2236,61 @@ def generer_main_courante():
         # ── Construction des 4 sections XML ──────────────────────────────
 
         section_01 = (
-            mc_titre_section("01", "Identification de la vacation") +
+            mc_titre_section("01", "Informations générales") +
             mc_tableau([
-                ("Réf. Vacation",          id_vacation),
-                ("Date",                   date_str),
-                ("Agent",                  agent_nom),
-                ("Site",                   site_nom),
-                ("Heure prise de service", heure_prise or "—"),
-                ("Heure de fin",           heure_fin   or "—"),
+                ("Main Courante n°",        id_vacation),
+                ("Date",                    date_str),
+                ("Client",                  client_ent or site_nom),
+                ("Agent",                   agent_nom or "—"),
+                ("Site",                    site_nom),
+                ("Heure de prise de service", heure_prise or "—"),
+                ("Heure de fin de service",   heure_fin   or "—"),
             ])
         )
 
         section_02 = (
             mc_titre_section("02", "Rondes effectuées") +
             mc_tableau([("Nombre de rondes", nb_rondes)]) +
-            mc_sous_titre_texte("Détail des rondes :",
-                                rondes_txt or "Aucun détail renseigné.", "120")
+            mc_sous_titre_texte("Détail des rondes :", None, "120") +
+            mc_rondes_par_ligne(rondes_txt)
         )
+
+        # Événements structurés (format "=> heure — type → action")
+        _evts_xml = mc_evenements_structures(evenements)
+        _evts_non_vides = evenements and evenements.strip() not in ("", "RAS", "Non renseigné.")
+
+        # desc_evt : si contient un log [HH:MM], le parser en blocs ; sinon afficher si pas redondant
+        import re as _re_log
+        _desc_a_log = bool(_re_log.search(r'\[\d{1,2}[h:]\d{2}\]', desc_evt_raw))
+        _action_a_log = bool(_re_log.search(r'\[\d{1,2}[h:]\d{2}\]', action_prise_raw))
+
+        if _desc_a_log and not _evts_non_vides:
+            # Transformer le log horodaté en blocs structurés
+            _evts_xml = _parse_log_horodaté(desc_evt_raw)
+            _extra_desc = ""
+            _extra_action = ""
+        else:
+            # Ne pas répéter si les événements structurés sont déjà affichés
+            _extra_desc = (mc_sous_titre_texte("Description de l'événement :", desc_evt)
+                           if desc_evt_raw not in ["", "-"] and not _evts_non_vides else "")
+            _extra_action = (mc_sous_titre_texte("Actions prises :", action_prise)
+                             if action_prise_raw not in ["", "-"] and not _action_a_log else "")
 
         section_03 = (
             mc_titre_section("03", "Événements et incidents") +
             mc_tableau([
-                ("Type d'événement",   type_evt),
-                ("Nombre d'incidents", nb_incidents),
+                ("Type(s) d'événement", type_evt),
+                ("Nombre d'incidents",  nb_incidents),
             ]) +
-            mc_sous_titre_texte("Événements notables :",
-                                evenements or "RAS — Aucun événement notable.", "120")
+            _evts_xml +
+            _extra_desc +
+            _extra_action
         )
-        if desc_evt:
-            section_03 += mc_sous_titre_texte("Description de l'événement :", desc_evt, "120")
-        if action_prise:
-            section_03 += mc_sous_titre_texte("Action prise :", action_prise, "120")
 
         section_04 = (
-            mc_titre_section("04", "Récapitulatif fin de vacation") +
+            mc_titre_section("04", "Récapitulatif de vacation") +
             mc_sous_titre_texte("Synthèse :",
-                                recap or "Vacation terminée sans incident notable.", "60") +
+                                recap if recap_raw not in ["", "-"] else "La vacation s'est déroulée sans incident notable. Aucune situation particulière à signaler.", "60") +
             '<w:p><w:pPr><w:spacing w:before="200" w:after="80"/></w:pPr>'
             '<w:r>' + rpr_badge  + '<w:t xml:space="preserve">' + badge_txt + '</w:t></w:r>'
             '<w:r>' + rpr_statut + '<w:t xml:space="preserve">   —   Statut : '
@@ -1019,12 +2305,33 @@ def generer_main_courante():
 
         if pos_visa > 0:
             tbl_sig_start = doc.rfind("<w:tbl>", 0, pos_visa)
-            pos_fin_last_tbl = doc.rfind("</w:tbl>", 0, tbl_sig_start)
-            if pos_fin_last_tbl > 0:
-                fin_infobox = pos_fin_last_tbl + len("</w:tbl>")
-                doc = doc[:fin_infobox] + nouveau_corps + doc[tbl_sig_start:]
+
+            # Trouver le DÉBUT des sections template (02 TYPE(S)... etc.)
+            # pour couper là et ne garder que header + infobox avant nos sections
+            _cut_pos = -1
+            for _m in ["TYPE(S) D", "TYPE D&apos;", "DESCRIPTION DE L&apos;",
+                       "DESCRIPTION DE L'", "ACTIONS REQUISES", "SUIVI / REMARQUES",
+                       "RÉCAPITULATIF", "RECAPITULATIF"]:
+                _p = doc.find(_m)
+                if 0 < _p < tbl_sig_start:
+                    _pp = doc.rfind("<w:p ", 0, _p)
+                    if _pp < 0:
+                        _pp = doc.rfind("<w:p>", 0, _p)
+                    if _pp > 0:
+                        if _cut_pos < 0 or _pp < _cut_pos:
+                            _cut_pos = _pp  # conserver le plus tôt
+
+            if _cut_pos > 0:
+                # Supprimer tout entre la fin de l'infobox et la signature
+                doc = doc[:_cut_pos] + nouveau_corps + doc[tbl_sig_start:]
             else:
-                doc = doc[:tbl_sig_start] + nouveau_corps + doc[tbl_sig_start:]
+                # Fallback : après le dernier tableau avant la signature
+                pos_fin_last_tbl = doc.rfind("</w:tbl>", 0, tbl_sig_start)
+                if pos_fin_last_tbl > 0:
+                    fin_infobox = pos_fin_last_tbl + len("</w:tbl>")
+                    doc = doc[:fin_infobox] + nouveau_corps + doc[tbl_sig_start:]
+                else:
+                    doc = doc[:tbl_sig_start] + nouveau_corps + doc[tbl_sig_start:]
         else:
             sect_pos = doc.rfind("<w:sectPr")
             if sect_pos > 0:
@@ -1082,16 +2389,55 @@ def generer_main_courante():
         with open(docx_path, "wb") as fout:
             fout.write(out.read())
 
-        # ── Convertir en PDF (LibreOffice) ────────────────────────────────
-        pdf_path = convertir_en_pdf(docx_path)
+        # ── Générer PDF : WeasyPrint (vrais emoji) → fallback LibreOffice ───
+        pdf_path = None
+        if _weasyprint_ok:
+            ctx_wp = {
+                'evenements_brut': evenements,
+                'parse_type_evt':  _parse_type_evt,
+                'professionnaliser': _professionnaliser,
+                'professionnaliser_batch': _professionnaliser_batch,
+                'desc_evt':     desc_evt if not _evts_non_vides else "",
+                'action_prise': action_prise if not _evts_non_vides else "",
+                'recap':        recap,
+                'type_evt':     type_evt,
+                'nb_incidents': nb_incidents,
+                'agent_nom':    agent_nom,
+                'client':       client_ent,
+                'sig_agent':    sig_agent_uri,
+                'sig_resp':     sig_resp_uri,
+                'photos':       photos_uris,
+                'photos_meta':  photos_meta,
+                'valide_par':   valide_par,
+                'date_validation': date_validation_txt,
+                'site_nom':     site_nom,
+                'id_vacation':  id_vacation,
+                'date_vacation': date_vacation,
+                'heure_prise':  heure_prise,
+                'heure_fin':    heure_fin,
+                'nb_rondes':    nb_rondes,
+                'rondes_txt':   rondes_txt,
+                'date_emission': date_emission,
+                'filename_pdf': filename_pdf,
+                'out_dir':      TEMP_DIR,
+            }
+            pdf_path = generer_pdf_html_mc(ctx_wp)
+        if not pdf_path:
+            logger.warning("WeasyPrint indisponible ou échec → fallback LibreOffice")
+            pdf_path = convertir_en_pdf(docx_path)
         if pdf_path:
             logger.info("✅ PDF Main Courante généré : " + filename_pdf)
-            return send_file(pdf_path, as_attachment=True,
-                             download_name=filename_pdf,
-                             mimetype="application/pdf")
+            from urllib.parse import quote as _q
+            _resp = send_file(pdf_path, as_attachment=True,
+                              download_name=filename_pdf,
+                              mimetype="application/pdf")
+            # Nom du fichier lisible par Make : {{decodeURL(3.headers.`x-filename`)}}
+            _resp.headers["X-Filename"] = _q(filename_pdf)
+            _resp.headers["Access-Control-Expose-Headers"] = "X-Filename, Content-Disposition"
+            return _resp
         else:
             return jsonify({
-                "error": "LibreOffice non disponible — impossible de générer le PDF Main Courante"
+                "error": "Impossible de générer le PDF Main Courante (WeasyPrint et LibreOffice indisponibles)"
             }), 500
 
     except Exception as e:
@@ -1102,7 +2448,7 @@ def generer_main_courante():
 @app.route("/health", methods=["GET"])
 def health():
     lo = shutil.which("libreoffice") or shutil.which("soffice")
-    return jsonify({"status": "OK", "version": "FINAL-23.0", "libreoffice": bool(lo)})
+    return jsonify({"status": "OK", "version": "MC-2026-11-04-signatures", "libreoffice": bool(lo), "weasyprint": _weasyprint_ok})
 
 
 @app.route("/test", methods=["GET"])
