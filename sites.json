@@ -1,0 +1,34 @@
+[
+  {
+    "nom": "La Villa",
+    "actif": true,
+    "rondes": 16,
+    "heureDebut": "19:00",
+    "heureFin": "03:00",
+    "consignes": "Ronde toutes les 30 min — Villa + parc.\nÉtage interdit aux invités.\nPas de danse sur le parquet RDC.\nPrévenir le locataire 45 min avant la fin de soirée.\nNuisances sonores : intervenir dès 22h00.\nFin de service : mettre l'alarme + clés en BAL."
+  },
+  {
+    "nom": "Salle des Tribunes",
+    "actif": true,
+    "rondes": 14,
+    "heureDebut": "19:00",
+    "heureFin": "02:00",
+    "consignes": "Ronde toutes les 30 min — stade + salle des tribunes.\nStade et pelouse interdits aux invités.\nPas de danse sur le parquet RDC.\nRefermer la porte électrique après arrivée des invités.\nPrévenir le locataire 45 min avant la fin de soirée.\nNuisances sonores : intervenir dès 22h00.\nFin de service : volets verrouillés + salle cheminée fermée à clé + clés en BAL."
+  },
+  {
+    "nom": "Marché de Noël Jouy-le-Moutier",
+    "actif": true,
+    "rondes": 15,
+    "heureDebut": "17:00",
+    "heureFin": "08:30",
+    "consignes": "Présence sur site IMPÉRATIVE 15 min minimum avant la prise de poste.\nSite non barriéré, accès non fermés : 2 entrées, 2 sorties et 1 entrée piétonne.\nRondes actives toute la nuit : surveillance des vitabris exposants.\nSurveillance renforcée à partir du vendredi : espace scénique et matériel de sonorisation.\nVérifier les macarons exposants pour l'accès au site (listing des exposants si besoin).\nIncident : contacter immédiatement l'autorité nécessaire (Police Municipale / Pompiers) puis le référent JET GUARDS.\nContacts : semaine Lounes ; week-end Sylvie DEMARET."
+  },
+  {
+    "nom": "FAYAT",
+    "actif": true,
+    "rondes": 12,
+    "heureDebut": "19:30",
+    "heureFin": "07:30",
+    "consignes": "Menace venant de personnes extérieures au chantier.\nVérifier que personne ne rôde aux alentours.\nStationner le véhicule au plus proche de l'entrée principale.\nFaire des rondes au minimum toutes les 1H et vérifier les accès, le matériel et les engins.\nEn cas d'intrusion, appeler les forces de l'ordre."
+  }
+]
