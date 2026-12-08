@@ -301,7 +301,7 @@ def convertir_en_pdf(docx_path):
         return None
 
 
-def _mc_html_events(evenements_brut, parse_fn, prof_fn, batch_fn=None, resume=None, photos_fn=None):
+def _mc_html_events(evenements_brut, parse_fn, prof_fn, batch_fn=None, resume=None, photos_fn=None, resume_full=None):
     """Génère le HTML des blocs événements (avec vrais emoji).
     Tous les textes sont réécrits en 1 seul appel API via batch_fn.
     Si `resume` est une liste, y ajoute (heure, type, description) pour le récapitulatif."""
@@ -339,6 +339,8 @@ def _mc_html_events(evenements_brut, parse_fn, prof_fn, batch_fn=None, resume=No
         type_txt = parse_fn(m.group(2).strip() if m else entete)
         if resume is not None:
             resume.append((heure, type_txt, desc))
+        if resume_full is not None:
+            resume_full.append({'heure': heure, 'type': type_txt, 'description': desc, 'action': action})
         parts_out.append(
             f'<div class="evt-block"><div class="evt-hdr">'
             f'<span class="evt-time">{h(heure)}</span>'
@@ -491,6 +493,8 @@ def generer_pdf_html_mc(ctx):
     # ── Photos associées à une ronde / un événement ───────────────────────────
     _pm = ctx.get('photos_meta') or []
     _utilisees = set()
+    _evts_full = []
+    _rondes_list = []
 
     def _photos_pour(kind, num, heure, legende):
         """Photos dont le nom porte R<n>/E<n> : on privilégie l'heure, sinon le numéro."""
@@ -517,7 +521,7 @@ def generer_pdf_html_mc(ctx):
 
     evt_html = _mc_html_events(ctx['evenements_brut'], ctx['parse_type_evt'],
                                ctx['professionnaliser'], ctx.get('professionnaliser_batch'),
-                               _resume_evts, photos_fn=_photos_evt)
+                               _resume_evts, photos_fn=_photos_evt, resume_full=_evts_full)
 
     # ── Textes professionnalisés : description, actions, récapitulatif ───────
     def _bloc_txt(titre, txt):
@@ -646,6 +650,7 @@ def generer_pdf_html_mc(ctx):
         if not _entries:
             _entries = [_rt]
         _bullets_html = ''
+        _rondes_list = list(_entries)
         for _n, e in enumerate(_entries, 1):
             _hh = _norm_h(e)
             _bullets_html += (
@@ -720,6 +725,26 @@ def generer_pdf_html_mc(ctx):
             '<span class="sec-ttl">Photos / Annexes</span></div>'
             f'<table class="photo-tbl">{_rows}</table>'
         )
+
+    if ctx.get('apercu'):
+        ctx.setdefault('apercu_out', {}).update({
+            'rondes': _rondes_list, 'evenements': _evts_full, 'synthese': _recap,
+            'nb_rondes': str(ctx.get('nb_rondes', '')), 'nb_incidents': str(ctx.get('nb_incidents', '')),
+        })
+        return 'APERCU'
+
+    # ── Libellé de validation selon le mode ─────────────────────────────────
+    _mode = str(ctx.get('mode_validation') or '').strip().lower()
+    _vp = ctx.get('valide_par') or ''
+    if _mode == 'auto':
+        _val_titre = "☑ Validé automatiquement"
+        _val_ligne = f"Validé automatiquement par Jet Guards — {h(_vp)}, responsable" if _vp else "Validé automatiquement par Jet Guards"
+    elif _mode == 'relu':
+        _val_titre = "☑ Relu et validé"
+        _val_ligne = f"Relu et validé par : {h(_vp)}"
+    else:
+        _val_titre = "☑ Rapport validé"
+        _val_ligne = f"Validé par : {h(_vp)}"
 
     html_doc = f"""<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
 <style>
@@ -930,8 +955,8 @@ body{{font-family:Arial,{_ef};font-size:9pt;color:#222222;background:white;
     {_sig_html(ctx.get('sig_agent'))}
   </div>
   <div class="sig-box">
-    <div class="sig-box-title">☑ Rapport validé</div>
-    <div class="sig-name"{'' if ctx.get('valide_par') else ' style="color:#9A9A9A"'}>Validé par : {h(ctx.get('valide_par') or '')}</div>
+    <div class="sig-box-title">{_val_titre}</div>
+    <div class="sig-name"{'' if ctx.get('valide_par') else ' style="color:#9A9A9A"'}>{_val_ligne}</div>
     <div class="sig-name"{'' if ctx.get('date_validation') else ' style="color:#9A9A9A"'}>Date : {h(ctx.get('date_validation') or '')}</div>
     {_sig_html(ctx.get('sig_resp'))}
   </div>
@@ -1637,7 +1662,19 @@ def generer_main_courante():
         logger.info("Photos associées : %s", [(m['kind'], m['num'], m['heure']) for m in photos_meta])
         valide_par    = str(data.get("valide_par", "") or "").strip()
         _dv_raw       = str(data.get("date_validation", "") or "").strip()
+        mode_validation = str(data.get("mode_validation", "") or "").strip().lower()
+        apercu        = str(data.get("apercu", "") or "").strip().lower() in ("1", "true", "oui", "yes")
         date_validation_txt = ""
+        if _dv_raw and re.search(r'\d{1,2}:\d{2}', _dv_raw):
+            try:  # date + heure réelles (ISO), affichées à l'heure de Paris
+                from zoneinfo import ZoneInfo
+                _d = datetime.fromisoformat(_dv_raw.replace('Z', '+00:00').replace(' ', 'T', 1))
+                if _d.tzinfo is not None:
+                    _d = _d.astimezone(ZoneInfo("Europe/Paris"))
+                date_validation_txt = _d.strftime("%d-%m-%Y à %Hh%M")
+                _dv_raw = ""
+            except Exception as _e:
+                logger.warning("Date de validation non lue (%s) : %s", _dv_raw[:30], _e)
         if _dv_raw:
             date_validation_txt = _dv_raw[:10]
             for _fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
@@ -2417,6 +2454,9 @@ def generer_main_courante():
                 'photos':       photos_uris,
                 'photos_meta':  photos_meta,
                 'valide_par':   valide_par,
+                'mode_validation': mode_validation,
+                'apercu':       apercu,
+                'apercu_out':   {},
                 'date_validation': date_validation_txt,
                 'site_nom':     site_nom,
                 'id_vacation':  id_vacation,
@@ -2430,6 +2470,11 @@ def generer_main_courante():
                 'out_dir':      TEMP_DIR,
             }
             pdf_path = generer_pdf_html_mc(ctx_wp)
+            if pdf_path == 'APERCU':
+                _o = ctx_wp.get('apercu_out', {})
+                _o.update({'id_vacation': id_vacation, 'site': site_nom, 'agent': agent_nom,
+                           'date_vacation': date_vacation})
+                return jsonify(_o)
         if not pdf_path:
             logger.warning("WeasyPrint indisponible ou échec → fallback LibreOffice")
             pdf_path = convertir_en_pdf(docx_path)
