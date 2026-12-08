@@ -347,7 +347,7 @@ def _mc_html_events(evenements_brut, parse_fn, prof_fn, batch_fn=None, resume=No
             f'<div class="evt-row"><span class="evt-lbl">Description :</span><span class="evt-val">{h(desc)}</span></div>'
             f'<div class="evt-row"><span class="evt-lbl action-lbl">Action :</span><span class="evt-val">{h(action)}</span></div>'
             f'</div>'
-            + (photos_fn(k + 1, heure) if photos_fn else '')
+            + (photos_fn(k + 1, heure, type_txt) if photos_fn else '')
             + f'</div>'
         )
     return '\n'.join(parts_out)
@@ -510,8 +510,10 @@ def generer_pdf_html_mc(ctx):
         mm = _re2.match(r'^\[?\s*(\d{1,2})\s*[h:]\s*(\d{2})', str(t or ''))
         return f"{int(mm.group(1))}h{mm.group(2)}" if mm else ''
 
-    def _photos_evt(num, heure):
-        return _photos_pour('E', num, _norm_h(heure), f'Photo(s) — événement de {heure}' if heure and heure != '—' else 'Photo(s) de l\'événement')
+    def _photos_evt(num, heure, type_txt=''):
+        _t = _re2.sub(r'^[^\w]+', '', str(type_txt or '')).strip()
+        _leg = 'Événement' + (f' {_t}' if _t else '') + (f' — {heure}' if heure and heure != '—' else '')
+        return _photos_pour('E', num, _norm_h(heure), _leg)
 
     evt_html = _mc_html_events(ctx['evenements_brut'], ctx['parse_type_evt'],
                                ctx['professionnaliser'], ctx.get('professionnaliser_batch'),
@@ -649,7 +651,7 @@ def generer_pdf_html_mc(ctx):
             _bullets_html += (
                 f'<div class="ronde-bullet"><span class="ronde-puce">&#x25BA;</span>'
                 f'<span class="ronde-txt">{h(e)}</span></div>'
-                + _photos_pour('R', _n, _hh, f'Photo(s) — ronde de {_hh.replace("h", "h")}' if _hh else 'Photo(s) de la ronde')
+                + _photos_pour('R', _n, _hh, f'Ronde — {_hh}' if _hh else f'Ronde {_n}')
             )
         rondes_sec = (
             '<div class="sec-bar"><span class="sec-num">02</span>'
@@ -696,6 +698,12 @@ def generer_pdf_html_mc(ctx):
     # ── Photos / Annexes (section 05, après le récapitulatif) ────────────────
     photos_sec = ""
     _ph = [m['uri'] for i, m in enumerate(_pm) if i not in _utilisees] if _pm else (ctx.get('photos') or [])
+    _caps = []
+    for i, m in enumerate(_pm):
+        if i in _utilisees:
+            continue
+        _caps.append((f"Ronde {m['heure'] or m['num']}" if m['kind'] == 'R' else
+                      f"Événement {m['heure'] or m['num']}" if m['kind'] == 'E' else ''))
     if _ph:
         _rows = ""
         for _i in range(0, len(_ph), 2):
@@ -703,7 +711,7 @@ def generer_pdf_html_mc(ctx):
             for _j in (_i, _i + 1):
                 if _j < len(_ph):
                     _cells += (f'<td class="photo-cell"><img class="photo-img" src="{_ph[_j]}" alt="Photo {_j+1}">'
-                               f'<div class="photo-cap">Photo {_j+1}</div></td>')
+                               f'<div class="photo-cap">{(_caps[_j] if _j < len(_caps) and _caps[_j] else "Photo " + str(_j+1))}</div></td>')
                 else:
                     _cells += '<td class="photo-cell-vide"></td>'
             _rows += f'<tr>{_cells}</tr>'
