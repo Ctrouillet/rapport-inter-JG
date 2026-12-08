@@ -19,4 +19,4 @@ COPY . .
 ENV PORT=5000
 EXPOSE 5000
 
-CMD gunicorn rapport_generator_final_v2:app --bind 0.0.0.0:$PORT --timeout 120 --workers 1
+CMD gunicorn rapport_generator_final_v3:app --bind 0.0.0.0:$PORT --timeout 120 --workers 1
