@@ -727,7 +727,14 @@ def generer_pdf_html_mc(ctx):
         )
 
     if ctx.get('apercu'):
+        _ev_html = ''.join(
+            '<div style="border-left:3px solid #C9A84C;padding:6px 10px;margin-bottom:8px;background:#ffffff">'
+            f'<b>{h(e["heure"])} — {h(e["type"])}</b><br>{h(e["description"])}<br><i>Action : {h(e["action"])}</i></div>'
+            for e in _evts_full) or '<div style="font-size:13px;color:#555">Aucun événement détaillé.</div>'
+        _ro_html = ''.join(f'<div style="font-size:13px">&#9658; {h(r)}</div>' for r in _rondes_list) \
+                   or '<div style="font-size:13px;color:#555">Aucune ronde détaillée.</div>'
         ctx.setdefault('apercu_out', {}).update({
+            'evenements_html': _ev_html, 'rondes_html': _ro_html,
             'rondes': _rondes_list, 'evenements': _evts_full, 'synthese': _recap,
             'nb_rondes': str(ctx.get('nb_rondes', '')), 'nb_incidents': str(ctx.get('nb_incidents', '')),
         })
