@@ -2505,6 +2505,128 @@ def generer_main_courante():
         return jsonify({"error": str(e)}), 500
 
 
+
+# ════════════════════════════════════════════════════════════════════
+#  IDENTIFICATION AGENT — rapprochement tolérant du nom saisi
+#  POST /identifier-agent  {"nom": "dupont jean"}
+#  Variables Render : NOTION_TOKEN et AGENT_API_KEY (obligatoires), AGENTS_DB_ID (option)
+#  Make doit envoyer l'en-tête  X-API-Key: <AGENT_API_KEY>
+# ════════════════════════════════════════════════════════════════════
+import unicodedata as _ud, difflib as _dl, time as _time
+
+_AGENTS_DB = os.environ.get("AGENTS_DB_ID", "214a12376ab3802d86a0c166920a50c3")
+_AGENTS_CACHE = {"t": 0, "rows": []}
+
+def _ag_norm(s):
+    s = _ud.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}", " ", s)   # dates éventuelles
+    s = re.sub(r"[^a-z ]+", " ", s)                           # tirets, points, chiffres
+    return [t for t in s.split() if len(t) > 1 or s.strip() == t]
+
+def _ag_affiche(nom):
+    """Nom propre pour la fiche : sans date ni texte parasite."""
+    nom = re.sub(r"\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}", "", str(nom or ""))
+    return re.sub(r"\s{2,}", " ", nom).strip(" -–")
+
+def _ag_charger(force=False):
+    if not force and _AGENTS_CACHE["rows"] and _time.time() - _AGENTS_CACHE["t"] < 600:
+        return _AGENTS_CACHE["rows"]
+    token = os.environ.get("NOTION_TOKEN", "")
+    if not token:
+        raise RuntimeError("NOTION_TOKEN absent dans les variables Render")
+    rows, cursor = [], None
+    while True:
+        body = {"page_size": 100}
+        if cursor:
+            body["start_cursor"] = cursor
+        req = urllib.request.Request(
+            "https://api.notion.com/v1/databases/%s/query" % _AGENTS_DB,
+            data=json.dumps(body).encode(), method="POST",
+            headers={"Authorization": "Bearer " + token, "Notion-Version": "2022-06-28",
+                     "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.loads(r.read().decode())
+        for pg in d.get("results", []):
+            if pg.get("archived") or pg.get("in_trash"):
+                continue
+            titre = "".join(t.get("plain_text", "") for t in
+                            (pg.get("properties", {}).get("Nom", {}).get("title") or []))
+            if titre.strip():
+                rows.append({"id": pg["id"], "nom": titre.strip(), "tok": _ag_norm(titre)})
+        if not d.get("has_more"):
+            break
+        cursor = d.get("next_cursor")
+    _AGENTS_CACHE.update(t=_time.time(), rows=rows)
+    return rows
+
+def _ag_score(saisie, agent):
+    """Score 0..1 indépendant de l'ordre prénom/nom, tolérant aux fautes."""
+    if not saisie or not agent:
+        return 0.0
+    if sorted(saisie) == sorted(agent):
+        return 1.0
+    restants = list(agent)
+    total = 0.0
+    for t in sorted(saisie, key=len, reverse=True):
+        if not restants:
+            break
+        best = max(restants, key=lambda a: _dl.SequenceMatcher(None, t, a).ratio())
+        r = _dl.SequenceMatcher(None, t, best).ratio()
+        if len(t) == 1 and best.startswith(t):      # initiale « J. Dupont »
+            r = 0.9
+        total += r
+        restants.remove(best)
+    return total / max(len(saisie), len(agent))
+
+def identifier_agent_nom(nom_saisi, agents=None):
+    agents = _ag_charger() if agents is None else agents
+    saisie = _ag_norm(nom_saisi)
+    if not saisie:
+        return {"statut": "inconnu", "nom_saisi": nom_saisi, "candidats": []}
+    notes = sorted(((round(_ag_score(saisie, a["tok"]), 3), a) for a in agents),
+                   key=lambda x: x[0], reverse=True)
+    cands = [{"id": a["id"], "nom": _ag_affiche(a["nom"]), "score": sc}
+             for sc, a in notes[:3] if sc >= 0.5]
+    if not cands:
+        return {"statut": "inconnu", "nom_saisi": nom_saisi, "candidats": []}
+    best = cands[0]
+    second = cands[1]["score"] if len(cands) > 1 else 0
+    if best["score"] >= 0.85 and best["score"] - second >= 0.08:
+        return {"statut": "trouve", "id": best["id"], "nom": best["nom"],
+                "score": best["score"], "nom_saisi": nom_saisi, "candidats": cands}
+    # Nom partiel (ex. « Bouguechtouli », « Eitel Ngalle ») : accepté seulement
+    # si UN SEUL agent contient tous les mots saisis (homonymes → à vérifier).
+    if sum(len(t) for t in saisie) >= 5:
+        couvrants = [a for a in agents
+                     if all(max((_dl.SequenceMatcher(None, t, x).ratio() for x in a["tok"]), default=0) >= 0.9
+                            for t in saisie)]
+        if len(couvrants) == 1:
+            a = couvrants[0]
+            return {"statut": "trouve", "id": a["id"], "nom": _ag_affiche(a["nom"]),
+                    "score": best["score"], "nom_saisi": nom_saisi, "candidats": cands}
+    return {"statut": "a_verifier", "id": "", "nom": _ag_affiche(nom_saisi),
+            "score": best["score"], "nom_saisi": nom_saisi, "candidats": cands}
+
+@app.route("/identifier-agent", methods=["POST"])
+def route_identifier_agent():
+    import hmac as _hmac
+    cle = os.environ.get("AGENT_API_KEY", "")
+    recue = request.headers.get("X-API-Key", "")
+    if not cle or not _hmac.compare_digest(cle, recue):
+        logger.warning("identifier-agent : appel refusé (clé absente ou invalide)")
+        return jsonify({"statut": "refuse"}), 401
+    try:
+        d = request.get_json(silent=True) or {}
+        res = identifier_agent_nom(d.get("nom", ""))
+        res["candidats_texte"] = ", ".join("%s (%d%%)" % (c["nom"], round(c["score"] * 100))
+                                            for c in res.get("candidats", []))
+        logger.info("Identification agent → %s", res["statut"])
+        return jsonify(res)
+    except Exception as e:
+        logger.error("identifier-agent : " + str(e), exc_info=True)
+        return jsonify({"statut": "erreur", "id": "", "nom": "", "erreur": str(e)}), 200
+
+
 @app.route("/health", methods=["GET"])
 def health():
     lo = shutil.which("libreoffice") or shutil.which("soffice")
